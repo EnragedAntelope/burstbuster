@@ -351,9 +351,88 @@ def test_focus_repicks_a_burst_and_moves_files_to_match(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "RUNS", tmp_path / "runs")
     api = app.Api()
     api._report, api._run = {"root": str(root), "level": "pose", "groups": [g]}, "run1"
-    assert api.focus(0) == {"ok": True, "skipped": 0}
+    assert api.focus(0) == {"ok": True, "skipped": 0, "group": g}
     by = {Path(s["id"]).name: s for s in g["shots"]}
     assert (by["a.jpg"]["keep"], by["b.jpg"]["keep"], by["b.jpg"]["held"]) == (True, False, True)
     assert g["top"] == str(a) and "user" not in by["b.jpg"]
     assert not b.exists() and a.exists() and c.exists()  # b moved to the holding folder; the copy left alone
     assert by["a (1).jpg"]["held"] is False and by["a (1).jpg"]["user"]
+
+
+@pytest.mark.parametrize("name", ["$RECYCLE.BIN", "@eaDir", "My.photoslibrary", "Cat Previews.lrdata"])
+def test_folders_of_other_apps_are_left_alone(tmp_path, name):
+    from burstbuster import app
+    _make(tmp_path, "ok.jpg")
+    inside = _make(tmp_path, f"{name}/originals/1.jpg")
+    assert [Path(p).name for p, _ in scan.walk(tmp_path)] == ["ok.jpg"]
+    assert app.Api().folder_info(str(tmp_path))["ok"]
+    assert not app.Api().folder_info(str(inside.parent))["ok"]
+
+
+def test_shot_with_a_cloud_only_part_is_left_whole(tmp_path, monkeypatch):
+    jpg, _, other = _make(tmp_path, "IMG_1.JPG"), _make(tmp_path, "IMG_1.MOV"), _make(tmp_path, "IMG_2.JPG")
+    real = scan.walk
+
+    def walk(root, recursive, skipped):
+        for p, st in real(root, recursive, skipped):
+            if p.endswith(".MOV"):
+                skipped.append(p)
+            else:
+                yield p, st
+    monkeypatch.setattr(scan, "walk", walk)
+    shots, skipped = scan.inventory(str(tmp_path))
+    assert [s.primary for s in shots] == [str(other)] and str(jpg) in skipped
+
+
+def test_put_back_accepts_a_photo_moved_back_by_hand(tmp_path):
+    root = tmp_path / "photos"
+    a, mov = _make(root, "IMG_1.JPG"), _make(root, "IMG_1.MOV")
+    fileops.set_aside(root, "run1", [_shot(a, mov)])
+    os.rename(Path(fileops.holding_dir(root, "run1")) / "IMG_1.JPG", a)
+    assert fileops.restore("run1") == {"restored": [str(a)], "skipped": []}
+    assert a.exists() and mov.exists() and fileops.open_runs() == []
+    assert not (root / HOLDING_DIR).exists()
+
+
+def test_photo_restored_from_the_recycle_bin_can_be_put_back(tmp_path, monkeypatch):
+    root, trash = tmp_path / "photos", tmp_path / "trash"
+    monkeypatch.setattr(fileops, "recycle_supported", lambda p: (True, ""))
+    a, b = _make(root, "IMG_1.JPG"), _make(root, "IMG_2.JPG")
+    fileops.set_aside(root, "run1", [_shot(a), _shot(b)])
+    held = Path(fileops.holding_dir(root, "run1")) / "IMG_1.JPG"
+    trash.mkdir()
+    fileops.recycle("run1", lambda paths: [os.rename(p, trash / Path(p).name) for p in paths])
+    assert fileops.reconcile() == [] and fileops.open_runs() == []
+    held.parent.mkdir(parents=True)
+    os.rename(trash / "IMG_1.JPG", held)  # what "Restore" does: back to where it was deleted from
+    fileops.reconcile()
+    assert fileops.run_shots("run1") == [str(a)]
+    assert fileops.restore("run1")["restored"] == [str(a)] and a.exists() and not b.exists()
+
+
+def test_reopened_review_follows_what_is_on_disk(tmp_path, monkeypatch):
+    from burstbuster import app
+    root = tmp_path / "photos"
+    a, b = _make(root, "a.jpg"), _make(root, "b.jpg")
+    fileops.set_aside(root, "run1", [_shot(a)])
+    monkeypatch.setattr(app, "RUNS", tmp_path / "runs")
+    shots = [{"id": str(a), "keep": True, "held": False, "recycled": True},
+             {"id": str(b), "keep": False, "held": True}]
+    app._save_json(app.RUNS / "run1.json", {"root": str(root), "groups": [{"shots": shots}]})
+    api = app.Api()
+    assert api.resume("run1")
+    got = [(s["keep"], s["held"], s["recycled"]) for s in api.get_report()["groups"][0]["shots"]]
+    assert got == [(False, True, False), (True, False, False)]
+
+
+def test_older_measurements_are_dropped(tmp_path, monkeypatch):
+    from burstbuster import pipeline
+    monkeypatch.setattr(pipeline, "APP_DIR", tmp_path)
+    for version in (pipeline.FEATURE_VERSION, pipeline.FEATURE_VERSION + 1):
+        monkeypatch.setattr(pipeline, "FEATURE_VERSION", version)
+        db = pipeline._cache()
+        assert db.execute("SELECT COUNT(*) FROM feats").fetchone()[0] == 0
+        db.execute("INSERT INTO feats VALUES ('a', 1, 1, ?, '{}')", (version,))
+        db.commit()
+        db.close()
+        assert pipeline.cached_feats(["a"]) == {"a": {}}

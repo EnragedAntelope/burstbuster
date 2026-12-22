@@ -96,7 +96,8 @@ It also tidies up copies:
   in "copy", "(1)", " 1" or "-edited" last), then the shortest path, then the oldest file. The reason is shown on
   the kept photo.
 - A set of copies where a removed copy has details the kept one lacks (a rating, a place, keywords) is shown
-  first, marked "Only the copies have: ...", unless the option below will save them.
+  first, marked "Only the copies have: ...", unless the option below will save them. So is a set where only a
+  removed copy comes with a RAW file or a Live Photo video.
 - **Keep photo details from copies that are removed** (off by default): when you send copies to the Recycle Bin,
   details the kept copy is missing (date taken, camera, place, rating, keywords, title, caption) are saved in a
   new sidecar file next to it, for example `IMG_1.jpg.xmp`, which digiKam, darktable and similar apps read
@@ -123,6 +124,10 @@ It also tidies up copies:
   or nothing too: if one of its files can't return, all of them stay in the holding folder.
 - Nothing is deleted permanently. On Windows network or removable drives (no Recycle Bin), set-aside photos stay
   in the holding folder for you to delete yourself.
+- Restoring from the Recycle Bin puts photos back in the holding folder. Start BurstBuster again and it offers to
+  put them back where they came from.
+- Recycle bins, NAS system folders and photo libraries of other apps (such as an Apple Photos library) are never
+  scanned.
 - Cloud-only OneDrive files are skipped on Windows, so a scan never triggers downloads.
 
 ## Privacy

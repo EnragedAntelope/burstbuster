@@ -1,6 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-let api, report = null, sel = { g: 0, i: 0 }, cmpShot = null;
+let api, report = null, sel = { g: 0, id: null }, cmpShot = null;  // sel.id null: the first photo of the set
 
 // ---------- small helpers ----------
 function el(tag, attrs = {}, ...kids) {
@@ -49,8 +49,8 @@ async function start() {
   if (s.level) document.querySelector(`input[name=level][value=${s.level}]`).checked = true;
   if (s.mode === "dupes") document.querySelector("input[name=mode][value=dupes]").checked = true;
   modeChanged();
-  if (s.ai_url && s.ai_url !== "") $("ai-url").value = s.ai_url;
-  if (s.ai) { $("ai").checked = true; aiToggle(s.ai_model); }
+  if (s.ai_url) $("ai-url").value = s.ai_url;
+  if (s.ai) { $("ai").checked = true; aiToggle(s.ai_model, s.ai_url); }
   checkFolder();
   showOpenRuns(st.open_runs);
   if (st.problems.length) {
@@ -87,13 +87,17 @@ window.droppedFolder = (path) => {
   $("folder").value = path; checkFolder();
 };
 
+async function toStart() { report = null; show("start"); showOpenRuns((await call("init")).open_runs); }
+
 let folderTimer;
+function folderPath() { return $("folder").value.trim().replace(/^(["'])(.*)\1$/, "$2"); }  // "Copy as path" adds quotes
 $("folder").addEventListener("input", () => { clearTimeout(folderTimer); folderTimer = setTimeout(checkFolder, 300); });
 $("browse").addEventListener("click", async () => { const f = await call("choose_folder"); if (f) { $("folder").value = f; checkFolder(); } });
 async function checkFolder() {
-  const f = $("folder").value.trim(), note = $("folder-note");
+  const f = folderPath(), note = $("folder-note");
   if (!f) { note.textContent = ""; $("scan").disabled = true; return; }
   const r = await call("folder_info", f);
+  if (f !== folderPath()) return;  // typed on since; a newer check is on its way
   $("scan").disabled = !r.ok;
   note.textContent = !r.ok ? r.why : r.recycle ? "" : r.recycle_why + " Set-aside photos will stay in the holding folder; nothing is deleted.";
 }
@@ -116,7 +120,7 @@ async function aiToggle(want, url) {
   status.textContent = `${aiInfo.name} found at ${aiInfo.url}.` +
     (aiInfo.models.some((m) => m.vision === true) ? " Vision models are listed first." : " Pick a model that can see images.");
   for (const m of aiInfo.models) sel.append(el("option", { value: m.id, selected: m.id === want }, m.id + (m.vision === false ? " (text only)" : "")));
-  if (!want && vision.length) sel.value = vision[0].id;
+  if (!aiInfo.models.some((m) => m.id === want) && vision.length) sel.value = vision[0].id;
   sel.disabled = false;
 }
 
@@ -129,40 +133,42 @@ function modeChanged() {
 for (const r of document.querySelectorAll("input[name=mode]")) r.addEventListener("change", modeChanged);
 
 $("scan").addEventListener("click", async () => {
-  const dupes = mode() === "dupes";
   const opts = {
-    folder: $("folder").value.trim(), recursive: $("recursive").checked, mode: mode(), merge: $("merge").checked,
+    folder: folderPath(), recursive: $("recursive").checked, mode: mode(), merge: $("merge").checked,
     level: document.querySelector("input[name=level]:checked").value,
-    ai: !dupes && $("ai").checked && !!(aiInfo && aiInfo.ok), ai_url: aiInfo && aiInfo.ok ? aiInfo.url : "",
+    ai: $("ai").checked && !!(aiInfo && aiInfo.ok), ai_url: aiInfo && aiInfo.ok ? aiInfo.url : $("ai-url").value.trim(),
     ai_model: $("ai-model").value || "",
   };
   if (!(await call("start_scan", opts))) return toast("A scan is already running.");
+  stopping = false; pace = {};
   show("progress"); poll();
 });
 $("clear-cache").addEventListener("click", async () => { await call("clear_cache"); toast("Saved measurements cleared."); });
 
 // ---------- progress ----------
+let stopping = false, pace = {};  // pace: when this stage started, and how much was done by then (saved results)
 async function poll() {
   const p = await call("progress");
-  $("p-stage").textContent = p.stage || "Working";
+  $("p-stage").textContent = stopping ? "Cancelling..." : p.stage || "Working";
+  if (p.stage !== pace.stage || !pace.total) pace = { stage: p.stage, total: p.total, t: Date.now(), done: p.done };
   const pct = p.total ? Math.round(100 * p.done / p.total) : 0;
   $("p-bar").style.width = (p.total ? pct : 3) + "%";
   let eta = "";
-  if (p.total && p.done > 2 && p.done < p.total) {
-    const secs = (Date.now() / 1000 - p.started) / p.done * (p.total - p.done);
+  if (p.total && p.done > pace.done + 2 && p.done < p.total) {
+    const secs = (Date.now() - pace.t) / 1000 / (p.done - pace.done) * (p.total - p.done);
     eta = secs > 90 ? ` - about ${Math.round(secs / 60)} min left` : ` - about ${Math.max(5, Math.round(secs / 5) * 5)} s left`;
   }
   $("p-count").textContent = p.total ? `${p.done} of ${p.total} photos${eta}` : "";
   if (p.running) return setTimeout(poll, 400);
-  if (p.error) { show("start"); toast("The scan stopped: " + p.error, 8000); return; }
+  if (p.error) { toast("The scan stopped: " + p.error, 8000); return toStart(); }  // it may have moved some already
   if (p.stage !== "done") { show("start"); toast(p.stage); return; }
   openReview(await call("get_report"));
 }
-$("cancel").addEventListener("click", () => { call("cancel"); $("p-stage").textContent = "Cancelling..."; });
+$("cancel").addEventListener("click", () => { call("cancel"); stopping = true; $("p-stage").textContent = "Cancelling..."; });
 
 // ---------- review ----------
 function openReview(rep) {
-  report = rep; sel = { g: 0, i: 0 };
+  report = rep; sel = { g: 0, id: null };
   show("review"); renderSummary(); renderNotes(); renderGroups();
 }
 
@@ -189,7 +195,8 @@ function renderNotes() {
     add("warn", el("span", {}, report.recycle_why + " Set-aside photos stay in the holding folder: ", el("code", {}, report.holding),
       ". Delete that folder yourself when you're happy, or press Restore all."));
   const blocked = report.groups.flatMap((g) => g.shots).filter((s) => s.blocked);
-  if (blocked.length) add("warn", el("span", {}, `${plural(blocked.length, "photo")} were left in place because: ${blocked[0].blocked}`));
+  if (blocked.length) add("warn", el("span", {}, `${plural(blocked.length, "photo")} left in place: ` +
+    [...new Set(blocked.map((s) => s.blocked))].join("; ") + "."));
   if (report.errors.length)
     add("", el("details", {}, el("summary", {}, `${plural(report.errors.length, "file")} could not be read and were left alone.`),
       el("ul", {}, report.errors.map((e) => el("li", {}, rel(e.path) + " - " + e.error)))));
@@ -201,28 +208,41 @@ function shotsOf(g) { return [...g.shots.filter((s) => s.keep), ...g.shots.filte
 function renderGroups() {
   const y = window.scrollY;  // re-rendering empties the page for a moment; keep the user's place
   const box = $("groups"); box.replaceChildren();
-  report.groups.forEach((g, gi) => {
-    const keepers = g.shots.filter((s) => s.keep), aside = g.shots.filter((s) => !s.keep).sort((a, b) => a.moment - b.moment);
-    const title = g.type === "duplicate" ? "Copies" : `Burst of ${g.shots.length}`;
-    const when = g.shots[0].time ? new Date(g.shots[0].time * 1000).toLocaleString() : "";
-    const card = el("article", { class: "group" + (gi === sel.g ? " focus" : ""), "data-g": gi },
-      el("div", { class: "g-head" },
-        el("div", {}, el("h3", { style: "display:inline;margin-right:8px" }, title),
-          el("span", { class: "tag " + g.confidence, title: g.confidence === "close"
-            ? "The photos were very similar. Worth a quick look." : "The pick was clearly better." },
-            g.confidence === "close" ? "Close call" : "Confident"),
-          ...g.flags.map((f) => el("span", { class: "tag close", style: "margin-left:6px" }, f))),
-        el("div", { class: "row" }, el("span", { class: "hint" }, when),
-          ...focusControls(g),
-          aside.some((s) => !s.recycled) ? el("button", { class: "btn small", title: "Keep every photo in this set",
-            onclick: () => keepWhole(g) }, g.type === "duplicate" ? "Keep all copies" : "Keep whole burst") : null)),
-      el("div", { class: "g-body" },
-        el("div", { class: "keepers" }, el("h4", {}, "Keeping"), keepers.map((s) => shotEl(gi, s))),
-        aside.length ? el("div", { class: "aside" }, el("h4", {}, "Set aside"), aside.map((s) => shotEl(gi, s))) : null));
-    box.append(card);
-  });
+  box.append(...report.groups.map(groupEl));
   window.scrollTo(0, y);
   markSel(false);
+}
+
+function groupEl(g, gi) {
+  const keepers = g.shots.filter((s) => s.keep), aside = g.shots.filter((s) => !s.keep).sort((a, b) => a.moment - b.moment);
+  const title = g.type === "duplicate" ? "Copies" : `Burst of ${g.shots.length}`;
+  // the camera's own clock, saved without a time zone
+  const when = g.shots[0].time != null ? new Date(g.shots[0].time * 1000).toLocaleString(undefined, { timeZone: "UTC" }) : "";
+  return el("article", { class: "group", "data-g": gi },
+    el("div", { class: "g-head" },
+      el("div", {}, el("h3", { style: "display:inline;margin-right:8px" }, title),
+        el("span", { class: "tag " + g.confidence, title: g.confidence === "close"
+          ? "The photos were very similar. Worth a quick look." : "The pick was clearly better." },
+          g.confidence === "close" ? "Close call" : "Confident"),
+        ...g.flags.map((f) => el("span", { class: "tag close", style: "margin-left:6px" }, f))),
+      el("div", { class: "row" }, el("span", { class: "hint" }, when),
+        ...focusControls(g),
+        aside.some((s) => !s.recycled) ? el("button", { class: "btn small", title: "Keep every photo in this set",
+          onclick: () => keepWhole(g) }, g.type === "duplicate" ? "Keep all copies" : "Keep whole burst") : null)),
+    el("div", { class: "g-body" },
+      el("div", { class: "keepers" }, el("h4", {}, "Keeping"), keepers.map((s) => shotEl(gi, s))),
+      aside.length ? el("div", { class: "aside" }, el("h4", {}, "Set aside"), aside.map((s) => shotEl(gi, s))) : null));
+}
+
+// redraw one set only: redrawing them all takes over a second with a thousand sets
+function redraw(g) {
+  const gi = report.groups.findIndex((x) => x.id === g.id), old = document.querySelector(`.group[data-g="${gi}"]`);
+  const focused = old.contains(document.activeElement);
+  report.groups[gi] = g;
+  old.replaceWith(groupEl(g, gi));
+  renderSummary();
+  const node = markSel(false);
+  if (focused && node) node.focus({ preventScroll: true });  // keep the keyboard where it was
 }
 
 // ---------- focus on one person ----------
@@ -230,7 +250,7 @@ let focusG = null;  // id of the burst waiting for a person to be clicked
 function focusControls(g) {
   if (g.type !== "burst" || !g.shots.some((s) => s.people && s.people.length)) return [];
   if (focusG === g.id) return [el("span", { class: "hint" }, "Click the person you care about in any photo"),
-    el("button", { class: "btn small", onclick: () => { focusG = null; renderGroups(); } }, "Cancel")];
+    el("button", { class: "btn small", onclick: () => { focusG = null; redraw(g); } }, "Cancel")];
   const out = [];
   if (g.focus) out.push(el("span", { class: "tag who", "data-tip": g.focus === "chosen"
     ? "Every photo is judged on the person you clicked (outlined)."
@@ -247,9 +267,8 @@ async function refocus(g, sid, idx) {
   focusG = null;
   const r = await call("focus", g.id, sid, idx);
   if (!r.ok) return toast(r.why, 6000);
-  toast(r.skipped ? `Picked again; ${plural(r.skipped, "photo")} could not be moved.` : "Picked again around that person.");
-  report = await call("get_report");
-  renderSummary(); renderGroups();
+  toast(r.skipped ? `Picked again; ${plural(r.skipped, "photo")} could not be moved.` : sid ? "Picked again around that person." : "Picked again.");
+  redraw(r.group);
 }
 
 // outlines over the thumbnail; the image is letterboxed into a 3:4 box, so map image pixels to that box
@@ -291,7 +310,7 @@ function shotEl(gi, s) {
     : el("div", { class: "btns" }, s.keep
       ? el("button", { class: "btn small", title: "Move this photo to the holding folder (X)", onclick: (e) => { e.stopPropagation(); setKeep(s, false); } }, "Set aside")
       : el("button", { class: "btn small", title: "Move this photo back and keep it (K)", onclick: (e) => { e.stopPropagation(); setKeep(s, true); } }, "Keep"));
-  return el("div", { class: "shot" + (s.keep ? " keep" : "") + (s.recycled ? " gone" : ""), tabindex: 0, "data-id": s.id,
+  return el("div", { onfocusin: () => selectShot(gi, s), class: "shot" + (s.keep ? " keep" : "") + (s.recycled ? " gone" : ""), tabindex: 0, "data-id": s.id,
     title: `${rel(s.id)}\n${facts.join(", ")}\nClick to compare (Space)`,
     onclick: () => { selectShot(gi, s); openCompare(s); } },
     pic, el("div", { class: "name" }, rel(s.id).split(/[\\/]/).pop()), el("ul", { class: "chips" }, reasons), btns);
@@ -311,29 +330,38 @@ async function setKeep(s, keep, force = false) {
   if (!r.ok && r.confirm) { if (confirm(r.confirm)) return setKeep(s, keep, true); return; }
   if (!r.ok) return toast(r.why, 6000);
   toast(keep ? "Moved back. Keeping it." : "Moved to the holding folder.");
-  report = await call("get_report");
-  renderSummary(); renderGroups();
+  redraw(r.group);
 }
 
 async function keepWhole(g) {
-  let why = null;
+  let why = null, now = g;
   for (const s of g.shots) if (!s.keep && !s.recycled) {
     const r = await call("set_keep", s.id, true, false);
     if (!r.ok) { why = r.why; break; }
+    now = r.group;
   }
-  report = await call("get_report"); renderSummary(); renderGroups();
+  redraw(now);
   toast(why || "Kept every photo in that set.", why ? 6000 : 3500);
 }
 
 // ---------- selection & keys ----------
-function selectShot(gi, s) { sel = { g: gi, i: shotsOf(report.groups[gi]).indexOf(s) }; markSel(false); }
-function curShot() { const g = report.groups[sel.g]; return g && shotsOf(g)[sel.i]; }
+function selectShot(gi, s) { sel = { g: gi, id: s.id }; markSel(false); }
+function curShot() {
+  const g = report.groups[sel.g];
+  return g && (g.shots.find((s) => s.id === sel.id) || shotsOf(g)[0]);
+}
 function markSel(scroll) {
   document.querySelectorAll(".shot.sel").forEach((e) => e.classList.remove("sel"));
-  document.querySelectorAll(".group").forEach((e) => e.classList.toggle("focus", +e.dataset.g === sel.g));
+  document.querySelectorAll(".group.focus").forEach((e) => e.classList.remove("focus"));
   const s = curShot(); if (!s) return;
   const node = document.querySelector(`.group[data-g="${sel.g}"] .shot[data-id="${CSS.escape(s.id)}"]`);
-  if (node) { node.classList.add("sel"); if (scroll) node.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+  if (!node) return;
+  node.classList.add("sel"); node.closest(".group").classList.add("focus");
+  if (scroll) {
+    node.focus({ preventScroll: true });  // so Space and Tab go on from this photo
+    node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+  return node;
 }
 
 document.addEventListener("keydown", (e) => {
@@ -344,18 +372,19 @@ document.addEventListener("keydown", (e) => {
     if (focusG !== null) { focusG = null; renderGroups(); }
     return;
   }
-  if ($("review").hidden || !report || !report.groups.length) return;
-  const n = shotsOf(report.groups[sel.g]).length;
+  if ($("review").hidden || !$("help").hidden || !report || !report.groups.length) return;
+  if ((e.key === " " || e.key === "Enter") && e.target.closest?.("button, summary")) return;  // it presses that button
+  const shots = shotsOf(report.groups[sel.g]), i = shots.indexOf(curShot());
   const k = e.key.toLowerCase();
-  if (e.key === "ArrowRight") sel.i = Math.min(sel.i + 1, n - 1);
-  else if (e.key === "ArrowLeft") sel.i = Math.max(sel.i - 1, 0);
-  else if (e.key === "ArrowDown") sel = { g: Math.min(sel.g + 1, report.groups.length - 1), i: 0 };
-  else if (e.key === "ArrowUp") sel = { g: Math.max(sel.g - 1, 0), i: 0 };
+  if (e.key === "ArrowRight") sel.id = shots[Math.min(i + 1, shots.length - 1)].id;
+  else if (e.key === "ArrowLeft") sel.id = shots[Math.max(i - 1, 0)].id;
+  else if (e.key === "ArrowDown") sel = { g: Math.min(sel.g + 1, report.groups.length - 1), id: null };
+  else if (e.key === "ArrowUp") sel = { g: Math.max(sel.g - 1, 0), id: null };
   else if (k === "k" || k === "x") {
     const s = cmpShot || curShot();
     if (s && !s.recycled && s.keep !== (k === "k")) { setKeep(s, k === "k"); if (cmpShot) closeCompare(); }
     return;
-  } else if (e.key === " ") { if ($("compare").hidden) openCompare(curShot()); else closeCompare(); }
+  } else if (e.key === " " || e.key === "Enter") { if ($("compare").hidden) openCompare(curShot()); else closeCompare(); }
   else return;
   e.preventDefault();
   if (cmpShot && e.key.startsWith("Arrow")) openCompare(curShot());
@@ -383,13 +412,16 @@ async function openCompare(s) {
 }
 async function fill(side, s) {
   const img = $("c-" + side), face = $("c-" + side + "f");
+  img._shot = s;
+  const stale = () => cmpShot === null || img._shot !== s;  // moved on to another photo while this one loaded
   img.removeAttribute("src"); face.removeAttribute("src"); face.hidden = true;
   $("c-" + side + "r").replaceChildren(...s.reasons.map((r) => el("li", {}, r)));
   $("c-" + side + "r").className = "chips" + (s.keep ? " good" : "");
-  const [u, f] = await Promise.all([call("image", s.id, 1100), call("face", s.id)]);
-  if (cmpShot === null) return;
-  if (u) img.src = u;
-  if (f) { face.src = f; face.hidden = false; face.title = "Face close-up, where sharpness and eyes were measured"; }
+  const [big, close] = [call("image", s.id, 1100), call("face", s.id)];
+  const u = await big;
+  if (u && !stale()) img.src = u;
+  const f = await close;
+  if (f && !stale()) { face.src = f; face.hidden = false; face.title = "Face close-up, where sharpness and eyes were measured"; }
 }
 function closeCompare() { $("compare").hidden = true; cmpShot = null; }
 $("c-close").addEventListener("click", closeCompare);
@@ -404,22 +436,22 @@ $("accept").addEventListener("click", async () => {
     (report.merge ? "\n\nPhoto details from removed copies are saved next to the copy you keep first." : "") +
     "\n\nYou can restore them from the Recycle Bin later.")) return;
   $("accept").disabled = true;
-  const r = await call("accept_all");
-  if (r.error) toast(r.error, 8000);
+  let r;
+  try { r = await call("accept_all"); } catch { return renderSummary(); }  // call() showed why; the button works again
   $("done-title").textContent = r.recycled ? "Sent to the Recycle Bin" : "Nothing was recycled";
-  $("done-text").textContent = `${plural(r.recycled, "file")} moved to the Recycle Bin.` +
+  $("done-text").textContent = `${plural(r.recycled, "file")} moved to the Recycle Bin.` + (r.error ? " " + r.error : "") +
     (r.left.length ? ` ${plural(r.left.length, "file")} stayed in the holding folder.` : "") +
     (r.kept_back ? ` ${r.kept_back} ${r.kept_back === 1 ? "copy was" : "copies were"} put back because their photo details could not be saved.` : "") +
-    " Changed your mind? Open the Recycle Bin and choose Restore.";
+    (r.recycled ? " Changed your mind? Restore them from the Recycle Bin: they return to the holding folder, and BurstBuster then offers to put them back." : "");
   show("done");
 });
 $("restore-all").addEventListener("click", async () => {
   if (!confirm("Put every set-aside photo back where it was?")) return;
   const r = await call("restore_all");
-  $("done-title").textContent = "Everything is back where it was";
+  $("done-title").textContent = r.skipped.length ? "Some photos could not be put back" : "Everything is back where it was";
   $("done-text").textContent = `${plural(r.restored, "photo")} put back.` + (r.skipped.length
-    ? ` ${r.skipped.length} could not be put back, for example: ${r.skipped[0][1]}.` : "");
+    ? ` ${plural(r.skipped.length, "problem")}, for example: ${r.skipped[0][1]}.` : "");
   show("done");
 });
 $("open-hold").addEventListener("click", () => call("open_holding"));
-$("again").addEventListener("click", async () => { report = null; show("start"); showOpenRuns((await call("init")).open_runs); });
+$("again").addEventListener("click", toStart);

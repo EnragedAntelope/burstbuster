@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from .scan import RAW_EXT
+from .scan import RAW_EXT, epoch
 
 WORK_LONG = 1280      # image size fed to the pose / object / embedding models
 EYE_CLOSED = 0.6      # eyeBlink blendshape above this = eye closed (open eyes behind glasses read up to ~0.45)
@@ -53,7 +53,7 @@ def embed(rgb, long=322):
     a = cv2.resize(rgb, (w2, h2), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
     a = ((a - _MEAN) / _STD).transpose(2, 0, 1)[None]
     cls = np.asarray(_m["dino"].run(None, {"pixel_values": a})[0])[0, 0]
-    return [float(x) for x in cls / np.linalg.norm(cls)]
+    return [round(float(x), 6) for x in cls / np.linalg.norm(cls)]  # rounded: halves the saved measurements
 
 
 def _mpimg(a):
@@ -61,29 +61,41 @@ def _mpimg(a):
     return mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(a))
 
 
+def _read_raw(path):
+    """(PIL image, capture time or None) of a RAW file: its embedded preview, or a quick half-size development when
+    it has none (many phone DNGs) or only a tiny one."""
+    import io
+    import rawpy
+    with rawpy.imread(path) as raw:
+        taken = raw.other.timestamp
+        try:
+            th = raw.extract_thumb()
+            im = Image.open(io.BytesIO(th.data)) if th.format == rawpy.ThumbFormat.JPEG else Image.fromarray(th.data)
+        except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError):
+            im = None
+        if im is None or max(im.size) < 1000:
+            # no auto brightness: it would hide an underexposed frame
+            im = Image.fromarray(raw.postprocess(half_size=True, use_camera_wb=True, no_auto_bright=True))
+    return im, epoch(taken) if taken and taken.year > 1970 else None
+
+
 def load_image(path):
     """RGB array at about half resolution (fast JPEG draft decode), orientation applied."""
-    ext = Path(path).suffix.lower()
-    if ext in RAW_EXT:
-        import io
-        import rawpy
-        with rawpy.imread(path) as raw:
-            th = raw.extract_thumb()
-        if th.format == rawpy.ThumbFormat.JPEG:
-            im = Image.open(io.BytesIO(th.data))
-        else:
-            im = Image.fromarray(th.data)
+    return _load(path)[0]
+
+
+def _load(path):
+    """(load_image() array, capture time of a RAW file or None)."""
+    taken = None
+    if Path(path).suffix.lower() in RAW_EXT:
+        im, taken = _read_raw(path)
     else:
-        if ext in (".heic", ".heif"):
-            import pillow_heif
-            pillow_heif.register_heif_opener()
         im = Image.open(path)
-        if im.format == "JPEG":
-            im.draft("RGB", (im.width // 2, im.height // 2))
+        im.draft("RGB", (im.width // 2, im.height // 2))  # JPEG only, HDR ones (MPO) included; ignored by the rest
     im = ImageOps.exif_transpose(im).convert("RGB")
     if max(im.size) > 3000:
         im.thumbnail((3000, 3000), Image.Resampling.LANCZOS)
-    return np.asarray(im)
+    return np.asarray(im), taken
 
 
 def sharpness(gray, box):
@@ -130,7 +142,6 @@ def _face_in_crop(img, cx, cy, half):
                 "box": box,
                 "blink_l": b.get("eyeBlinkLeft", 0.0), "blink_r": b.get("eyeBlinkRight", 0.0),
                 "smile": (b.get("mouthSmileLeft", 0.0) + b.get("mouthSmileRight", 0.0)) / 2,
-                "jaw_open": b.get("jawOpen", 0.0),
                 "yaw": yaw, "pitch": pitch,
             }, d
     return best
@@ -138,7 +149,7 @@ def _face_in_crop(img, cx, cy, half):
 
 def measure(path):
     """All measurements for one photo, as a JSON-friendly dict."""
-    img = load_image(path)
+    img, taken = _load(path)
     H, W = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     k = WORK_LONG / max(H, W)
@@ -217,12 +228,11 @@ def measure(path):
         # body sharpness too, so a burst where only some faces were found can still compare like with like
         "body_sharp": sharpness(gray, max(people, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))) if people else None,
         "clip_hi": float((g_small >= 250).mean()),
-        "clip_lo": float((g_small <= 5).mean()),
         "brightness": float(g_small.mean() / 255),
         "faces": faces,
-        "n_people": len(people),
         "persons": persons,
         "emb": embed(small),
+        "time": taken,
     }
 
 

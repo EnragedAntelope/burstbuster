@@ -1,6 +1,7 @@
 """Picking and grouping logic on synthetic measurements (no models, no real photos)."""
 import cv2
 import numpy as np
+from PIL import Image
 
 from burstbuster import features, group, pick
 from burstbuster.scan import Shot
@@ -90,8 +91,8 @@ def test_apple_burst_id_parsed_and_groups():
     assert _apple_burst_id(mn) == "ABCD-1234"
     assert _apple_burst_id(b"Canon...") is None and _apple_burst_id(None) is None
     # same burst id joins shots even when far apart in time and look
-    a = Shot(primary="a.jpg", files=[("a.jpg", 1, 1)], time=0, camera="c", exif={"burst": "X"})
-    b = Shot(primary="b.jpg", files=[("b.jpg", 1, 1)], time=20, camera="c", exif={"burst": "X"})
+    a = Shot(primary="a.jpg", files=[("a.jpg", 1, 1)], time=100, camera="c", exif={"burst": "X"})
+    b = Shot(primary="b.jpg", files=[("b.jpg", 1, 1)], time=120, camera="c", exif={"burst": "X"})
     assert len(group.bursts([a, b], {"a.jpg": {"emb": _emb(1)}, "b.jpg": {"emb": _emb(2)}})) == 1
 
 
@@ -133,7 +134,7 @@ def test_exact_copy_keeps_companions_then_plain_name():
 def _burst(specs):
     shots, feats = [], {}
     for i, (t, f) in enumerate(specs):
-        s = Shot(primary=f"p{i}.jpg", files=[(f"p{i}.jpg", 1, 1)], time=t, camera="cam")
+        s = Shot(primary=f"p{i}.jpg", files=[(f"p{i}.jpg", 1, 1)], time=100 + t, camera="cam")
         shots.append(s)
         feats[s.id] = f
     return shots, feats
@@ -241,3 +242,19 @@ def test_a_burst_always_keeps_one_even_if_all_bad():
     out = pick.pick_burst(shots, feats)
     assert sum(v["keep"] for v in out["shots"].values()) == 1
     assert out["flags"] and out["confidence"] == "close"
+
+
+def test_date_without_a_time_of_day_is_no_burst():
+    shots, feats = _burst([(0, _feat(1, _emb(i))) for i in range(4)])
+    for s in shots:
+        s.time = 86400.0 * 9000  # scanned album pages dated by hand: all at 00:00:00
+    assert group.bursts(shots, feats) == []
+
+
+def test_hdr_jpeg_is_measured_like_a_plain_one(tmp_path):
+    im = Image.fromarray((np.random.default_rng(0).random((800, 1200, 3)) * 255).astype(np.uint8))
+    im.save(tmp_path / "a.jpg", quality=92)
+    im.save(tmp_path / "hdr.jpg", "MPO", save_all=True, append_images=[im.resize((300, 200))], quality=92)
+    assert Image.open(tmp_path / "hdr.jpg").format == "MPO"
+    a, b = (features.load_image(str(tmp_path / n)) for n in ("a.jpg", "hdr.jpg"))
+    assert a.shape == b.shape == (400, 600, 3) and (a == b).all()

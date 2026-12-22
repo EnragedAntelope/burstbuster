@@ -181,8 +181,13 @@ def write_sidecar(primary, add):
            '   xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/"'
            f"{a}>{body}\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n")
     path = sidecar_path(primary)
-    with open(path, "x", encoding="utf-8") as fh:  # "x": fail rather than replace an existing file
-        fh.write(doc)
+    fh = open(path, "x", encoding="utf-8")  # "x": fail rather than replace an existing file
+    try:
+        with fh:
+            fh.write(doc)
+    except OSError:  # disk full: a half-written sidecar would count as the photo's own from now on
+        os.unlink(path)
+        raise
     return path
 
 

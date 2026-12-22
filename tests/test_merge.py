@@ -1,6 +1,7 @@
 """Carrying photo details from removed copies to the kept one. Synthetic JPEGs in temp folders only."""
 import os
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -154,3 +155,24 @@ def test_heic_copy_with_edited_details_matches(tmp_path):
     h = {n: scan.pixel_hash(str(tmp_path / n)) for n in ("a.heic", "b.heic", "c.heic")}
     assert open(tmp_path / "a.heic", "rb").read() != open(tmp_path / "b.heic", "rb").read()
     assert h["a.heic"] and h["a.heic"] == h["b.heic"] != h["c.heic"]
+
+
+def test_half_written_sidecar_is_removed(tmp_path, monkeypatch):
+    _jpeg(tmp_path / "a.jpg")
+
+    class Full:
+        def __init__(self, path, *a, **k):
+            Path(path).write_text("<x")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def write(self, doc):
+            raise OSError(28, "No space left on device")
+    monkeypatch.setattr(merge, "open", Full, raising=False)
+    with pytest.raises(OSError):
+        merge.write_sidecar(str(tmp_path / "a.jpg"), {"rating": "5"})
+    assert [p.name for p in tmp_path.iterdir()] == ["a.jpg"]

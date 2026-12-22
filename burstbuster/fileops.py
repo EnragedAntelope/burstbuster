@@ -165,13 +165,17 @@ def restore(run, shot_ids=None):
         hold = holding_dir(rows[0][4], run)
         if shot_ids is not None and shot not in shot_ids:
             continue
-        taken = next((src for _, _, src, _, _ in rows if os.path.lexists(src)), None)
+        taken = next((src for _, _, src, dst, _ in rows if os.path.lexists(src) and os.path.lexists(dst)), None)
         if taken:  # all of a shot's files or none, as when setting aside
             skipped.append([shot, f"{os.path.basename(taken)} already exists in the original folder"])
             continue
-        done = []
+        done, by_hand = [], False
         try:
             for row_id, _, src, dst, _ in rows:
+                if os.path.lexists(src):  # and not in the holding folder: you moved it back yourself
+                    _set(db, row_id, "restored", "was already back")
+                    by_hand = True
+                    continue
                 if not os.path.exists(dst):  # gone already; bringing back the rest is still right
                     skipped.append([shot, f"{os.path.basename(dst)} is missing from the holding folder"])
                     if os.path.isdir(rows[0][4]):  # drive is there: removed by hand, as in recycle()
@@ -190,7 +194,7 @@ def restore(run, shot_ids=None):
                     pass  # it is back in the original folder, as its "restored" row says
             skipped.append([shot, f"could not move back: {e.strerror or e}"])
             continue
-        if done:
+        if done or by_hand:
             restored.append(shot)
     if hold:
         _write_manifest(db, run, hold)
@@ -281,9 +285,17 @@ def _prune_empty(hold):
 
 
 def reconcile():
-    """After a crash: settle any move that was journaled but not confirmed. Returns problems to show."""
+    """After a crash: settle any move that was journaled but not confirmed. Returns problems to show.
+    Also picks up photos restored from the Recycle Bin: Windows puts them back in the holding folder."""
     db = _db()
     problems = []
+    left = "state IN ('recycled', 'gone')"
+    for run, root in db.execute(f"SELECT DISTINCT run, root FROM moves WHERE {left}").fetchall():
+        if os.path.isdir(holding_dir(root, run)):
+            for row_id, dst in db.execute(f"SELECT id, dst FROM moves WHERE run=? AND root=? AND {left}",
+                                          (run, root)).fetchall():
+                if os.path.lexists(dst):
+                    _set(db, row_id, "moved", "back in the holding folder")
     for row_id, src, dst in db.execute("SELECT id, src, dst FROM moves WHERE state='planned'").fetchall():
         s, d = os.path.lexists(src), os.path.lexists(dst)
         if d and s and os.path.samefile(src, dst):  # POSIX move stopped between link and unlink

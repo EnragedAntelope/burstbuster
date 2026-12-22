@@ -12,14 +12,19 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from . import APP_DIR, features, group, merge, models, pick, scan
 
-# bump when measure() output changes, to invalidate the cache; at the next bump also drop the unused
-# clip_lo, jaw_open and n_people from features.measure()
-FEATURE_VERSION = 4
+FEATURE_VERSION = 5  # bump when measure() output changes, to invalidate the cache
+
+
+class _Cancelled(Exception):
+    pass
 
 
 def _cache():
     APP_DIR.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(APP_DIR / "cache.sqlite")
+    if db.execute("PRAGMA user_version").fetchone()[0] != FEATURE_VERSION:  # nothing older is ever read again
+        db.execute("DROP TABLE IF EXISTS feats")
+        db.execute(f"PRAGMA user_version={FEATURE_VERSION}")
     db.execute("CREATE TABLE IF NOT EXISTS feats(path TEXT PRIMARY KEY, size INT, mtime INT, ver INT, data TEXT)")
     return db
 
@@ -75,29 +80,46 @@ def analyze(root, recursive=True, level="pose", progress=None, cancelled=None, l
     mode "dupes": copies only, without the models or burst picking (much faster).
     keep_details: the "Keep photo details" option (merge.py) is on; without it, a set of copies holding details
     the kept one lacks is marked for a look."""
-    progress = progress or (lambda *a: None)
-    cancelled = cancelled or (lambda: False)
+    try:
+        return _analyze(root, recursive, level, progress or (lambda *a: None), cancelled or (lambda: False), log, ai,
+                        mode, keep_details)
+    except _Cancelled:
+        return None
+
+
+def _analyze(root, recursive, level, progress, cancelled, log, ai, mode, keep_details):
+    def step(stage):
+        """Announce a stage; returns its tick(done, total) for loops that read files."""
+        progress(stage, 0, 0)
+
+        def tick(done=0, total=0):
+            if cancelled():
+                raise _Cancelled
+            if total:
+                progress(stage, done, total)
+        return tick
+
     t0 = time.time()
     root = os.path.abspath(root)
-    progress("Finding photos", 0, 0)
-    shots, skipped_cloud = scan.inventory(root, recursive)
+    shots, skipped_cloud = scan.inventory(root, recursive, step("Finding photos"))
 
     feats, errors = ({}, []) if mode == "dupes" else _measure_all(shots, progress, cancelled, log)
     if feats is None:
         return None
     if mode != "dupes":
         shots = [s for s in shots if s.id in feats]  # unreadable files are never suggested for removal
+        for s in shots:
+            if s.time is None:
+                s.time = feats[s.id]["time"]  # RAW-only shots. Their camera stays "", so they never mix with JPEGs
     photos = len(shots)
-    progress("Comparing copies" if mode == "dupes" else "Choosing the best", 0, 0)
+    tick = step("Comparing copies")
     groups = []
 
     # Copies first, surest kind first; only the kept copy goes on to the next step.
-    for g in scan.exact_duplicates(shots):
+    for g in scan.exact_duplicates(shots, tick):
         _add_copies(groups, sorted(g, key=_copy_rank), feats, lambda k, s: f"Exact copy of {_rel(k, root)}")
     shots = _not_aside(shots, groups)
-    if cancelled():
-        return None
-    for g in scan.same_pixels(shots):
+    for g in scan.same_pixels(shots, tick):
         _add_copies(groups, sorted(g, key=_copy_rank), feats, lambda k, s: f"Same picture as {_rel(k, root)}, "
                     + ("fewer photo details" if s.exif.get("tags", 0) < k.exif.get("tags", 0)
                        else "different photo details"))
@@ -106,7 +128,8 @@ def analyze(root, recursive=True, level="pose", progress=None, cancelled=None, l
     # Smaller saves of the same capture: the picker would judge them on blur and smile, and could keep one.
     # Tiny colour thumbnails, not the model embedding: that ignores colour, so a black-and-white edit would match.
     n = Counter((s.camera, s.time) for s in shots if s.time is not None and s.exif.get("dims"))
-    looks = {s.id: scan.look(s.primary) for s in shots if n[(s.camera, s.time)] > 1}
+    alike = [s for s in shots if n[(s.camera, s.time)] > 1]
+    looks = {s.id: tick(i, len(alike)) or scan.look(s.primary) for i, s in enumerate(alike)}
     for g in group.resized_copies(shots, looks):
         _add_copies(groups, g, feats, lambda k, s: f"Smaller copy ({_dims(s)}) of {_rel(k, root)}",
                     f"Full-size original ({_dims(g[0])})")
@@ -120,6 +143,7 @@ def analyze(root, recursive=True, level="pose", progress=None, cancelled=None, l
         groups[-1]["confidence"] = "close"
     shots = _not_aside(shots, groups)
 
+    step("Choosing the best")
     pending_ai = []
     for b in group.bursts(shots, feats) if mode != "dupes" else []:
         r, g = burst_group(b, feats, level)
@@ -161,10 +185,11 @@ def analyze(root, recursive=True, level="pose", progress=None, cancelled=None, l
             # details only the copies have, which recycling them would lose: without the option, or when the kept
             # copy already has a sidecar (never edited), all of them; with it, the ones the copies disagree on
             sidecar = any(p.lower().endswith(".xmp") for p in k["files"]) or os.path.exists(merge.sidecar_path(k["id"]))
-            lost = conflicts + (list(add) if not keep_details or sidecar else [])
+            lost = [merge.FIELDS[f] for f in conflicts + (list(add) if not keep_details or sidecar else [])]
+            lost += sorted(set().union(*(_extras(s["files"]) for s in g["shots"] if s is not k)) - _extras(k["files"]))
             if lost:
                 g["confidence"] = "close"
-                g["flags"].append("Only the copies have: " + ", ".join(dict.fromkeys(merge.FIELDS[f] for f in lost)))
+                g["flags"].append("Only the copies have: " + ", ".join(dict.fromkeys(lost)))
     groups.sort(key=lambda g: (g["confidence"] != "close", g["type"] != "burst", g["id"]))
 
     aside = [s for g in groups for s in g["shots"] if not s["keep"]]
@@ -198,6 +223,12 @@ def _not_aside(shots, groups):
     return [s for s in shots if s.id not in aside]
 
 
+def _extras(files):
+    """What a shot's files hold besides the picture that no other copy can replace."""
+    exts = {Path(p).suffix.lower() for p in files}
+    return {name for name, kind in (("the RAW file", scan.RAW_EXT), ("a video", {".mov", ".mp4"})) if exts & kind}
+
+
 def _rel(s, root):
     return os.path.relpath(s.primary, root)
 
@@ -210,7 +241,9 @@ def edited_copies(shots):
     """Groups of [original, edited version, ...]: a name marked as an edit of another photo in the same folder,
     taken in the same second (an edit keeps the capture time; its pixels and size may differ)."""
     second = lambda s: (os.path.dirname(s.primary).lower(), math.floor(s.time))  # noqa: E731
-    originals = {(*second(s), Path(s.primary).stem.lower()): s for s in shots if s.time is not None}
+    # no dims: a RAW-only original. The edit is then the finished picture, not a spare version
+    originals = {(*second(s), Path(s.primary).stem.lower()): s for s in shots
+                 if s.time is not None and s.exif.get("dims")}
     out = {}  # an edit of an edit gives a second set; _add_copies merges the two
     for s in shots:
         m = s.time is not None and _EDIT_NAME.fullmatch(Path(s.primary).stem)

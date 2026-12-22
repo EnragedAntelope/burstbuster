@@ -6,9 +6,9 @@ approval. User-facing usage lives in README.md; this file is for working on the 
 
 ## Current state
 
-_Last verified: 2026-11-24_
+_Last verified: 2026-12-21_
 
-- **Status:** main is v1.1.5 (`burstbuster.__version__`), public on GitHub (one release per version); CI runs
+- **Status:** main is v1.1.6 (`burstbuster.__version__`), public on GitHub (one release per version); CI runs
   pytest on Windows, Ubuntu and macOS x Python 3.11-3.14 (`.github/workflows/tests.yml`).
 - **Works:** read-only CLI scan; grouping and picking (eval passed on a private local test set at all three
   levels before release); journaled move / restore / recycle with tests; pywebview GUI (start, progress, review with
@@ -30,7 +30,11 @@ _Last verified: 2026-11-24_
   and it takes the oldest copy's mtime; a failed write puts that set's copies back; underexposed frames set aside
   ("Darker", relative to the brightest shot, checked on real dark bursts); a crash at startup under `pythonw`
   is written to `APP_DIR\log.txt` (checked with a forced crash); at start, saved reviews (`APP_DIR\runs`) of runs
-  with nothing left in a holding folder are deleted (`Api.init`); macOS/Linux support (Trash via
+  with nothing left in a holding folder are deleted (`Api.init`); photos restored from the Recycle Bin (they land in
+  the holding folder) are picked up again at start (`fileops.reconcile`); RAW-only shots are grouped by the capture
+  time LibRaw reads, and RAW files without a usable preview are developed at half size (`features._read_raw`,
+  checked on real samples of every type in `scan.RAW_EXT` except `.nrw`); a RAW file or video that only a removed
+  copy has flags the set "close"; macOS/Linux support (Trash via
   send2trash, Qt webview on Linux, `start.sh`). Linux checked in WSL Ubuntu: CLI scan with models, window
 opens with a working bridge, set-aside then Trash on dummy files. macOS: CI tests only.
 - **In progress:** nothing.
@@ -45,19 +49,16 @@ opens with a working bridge, set-aside then Trash on dummy files. macOS: CI test
     joins different screenshots of one app.
   - Re-tune `group.LOCAL_DIFF` on real exports (set on the public Windows wallpapers with synthetic edits) and
     re-time the README speed figures (copy matching now decodes candidates at 256 px).
-  - DupeDestroyer: re-take `docs/start.png` (start screen now has the mode toggle and details checkbox), try it
-    on a real library, check a written sidecar opens in digiKam or darktable.
-  - Live-window click-through, including "Focus on a person", and real drag-and-drop (see gaps).
-- **Known gaps:** the review screen has been used in the live window; a full live run through to the Recycle
-  Bin is (unknown - confirm before relying on this); the Recycle Bin call itself is verified on a dummy file.
-  Drag-and-drop is wired (pywebview DOM drop event) but untested with a real drag.
+  - DupeDestroyer: try it on a real library, check a written sidecar opens in digiKam or darktable.
+  - Real drag-and-drop (see gaps).
+- **Known gaps:** a full run in the live Windows window (scan, keyboard, "Focus on a person", compare, Recycle Bin,
+  restore from it, Put back) is checked on generated demo photos only. Drag-and-drop is wired (pywebview DOM drop event) but untested with a real drag.
   Apple BurstUUID grouping is in, but the private test photos have none (taps, not held-shutter bursts).
   Moment threshold retuned to 0.10 from user feedback (near-identical shots were kept as separate
   moments); `testset/labels.json` follows that coarser meaning. The private `testset/` is not present in
   every checkout, so `tools/eval.py` only runs where it exists. Not built: aesthetic score (judged not to
   help near-identical shots), GPU inference, video analysis. Person following is tuned on one
-  outdoor burst only (`pick.SAME_PERSON`); `Api.focus` (re-pick plus file moves) crashed from v1.1.0 to v1.1.3
-  and is now tested in pytest and driven without a window on real models, not yet in the live window.
+  outdoor burst only (`pick.SAME_PERSON`); two people who look almost the same can be swapped between frames.
   "Nicer pose" is not measured at all.
   The darker-frame limits (`pick.DARKER`, `OTHER_POSE_DARK`) were tuned on four private bursts with little
   margin (a dark frame at 78%, a normal one at 81%). Brightness is a gate, not a rank: of two passing frames
@@ -139,5 +140,12 @@ Python 3.11+ venv in `.venv` (onnxruntime, Pillow and rawpy set the floor). Mode
 - Within a burst, sharpness is compared on one basis for every shot (face, else body, else frame;
   `pick._sharp_basis`): face and body scores differ ~100x, and dark shots often lose the face.
 - `APP_DIR` moved from `%LOCALAPPDATA%\BurstPhotoBuster` (old name); `__init__.py` migrates it once.
-- Bump `FEATURE_VERSION` in `pipeline.py` whenever `features.measure()` output changes.
+- Bump `FEATURE_VERSION` in `pipeline.py` whenever `features.measure()` output changes (older rows are dropped).
+- `Shot.time` is the camera clock as seconds since 1970 with no time zone (`scan.epoch`; `datetime.timestamp()`
+  crashes on Windows before 1970). Show it as UTC. Exactly 00:00:00 means a date with no time of day.
+- `scan.managed_dir` lists folders that must never be scanned (recycle bins, photo libraries); moving a file out of
+  a photo library breaks it.
+- START.bat and start.sh copy `requirements.txt` into `.venv` after a complete install and compare it on every
+  start, so interrupted setups and changed requirements are installed.
+- The review page redraws only the changed set (`redraw` in `app.js`); `set_keep` and `focus` return it as `group`.
 - Plain keyboard characters only in code, docs and commits.

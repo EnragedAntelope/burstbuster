@@ -7,14 +7,14 @@ import os
 import subprocess
 import sys
 import threading
-import time
+import traceback
 from pathlib import Path
 
 import webview
 from PIL import Image, ImageOps
 
 from . import APP_DIR, fileops, merge, vlm
-from .scan import IMAGE_EXT
+from .scan import IMAGE_EXT, managed_dir
 
 UI = Path(__file__).resolve().parent / "ui"
 SETTINGS = APP_DIR / "settings.json"
@@ -46,8 +46,7 @@ def _render(path, long_side):
     """Downscaled, correctly rotated preview. Opens the file read-only."""
     if Path(path).suffix.lower() in IMAGE_EXT - {".heic", ".heif"}:
         im = Image.open(path)
-        if im.format == "JPEG":
-            im.draft("RGB", (long_side, long_side))
+        im.draft("RGB", (long_side, long_side))
         im = ImageOps.exif_transpose(im)
     else:
         from .features import load_image
@@ -61,7 +60,7 @@ class Api:
         self._window = None
         self._report = None
         self._run = None
-        self._prog = {"stage": "", "done": 0, "total": 0, "running": False, "error": None, "started": 0}
+        self._prog = {"stage": "", "done": 0, "total": 0, "running": False, "error": None}
         self._cancel = False
         self._thumbs = {}
         self._lock = threading.Lock()
@@ -83,6 +82,10 @@ class Api:
     def folder_info(self, path):
         if not path or not os.path.isdir(path):
             return {"ok": False, "why": "That folder doesn't exist."}
+        managed = next((p for p in Path(os.path.abspath(path)).parts if managed_dir(p)), None)
+        if managed:
+            return {"ok": False, "why": f"{managed} is looked after by another app, or holds photos already set aside. "
+                                        "Choose another folder."}
         ok, why = fileops.recycle_supported(path)
         return {"ok": True, "recycle": ok, "recycle_why": why}
 
@@ -92,7 +95,8 @@ class Api:
             if url:
                 if not vlm.is_local(url):
                     return {"ok": False, "why": "Only servers on this computer or your home network are allowed."}
-                info = {"name": "Custom server", "url": url, "models": vlm.list_models(url)}
+                name = next((n for n, known in vlm.KNOWN if known == url), "Custom server")
+                info = {"name": name, "url": url, "models": vlm.list_models(url)}
             else:
                 info = vlm.detect()
                 if not info:
@@ -117,8 +121,7 @@ class Api:
             return False
         _save_json(SETTINGS, opts)
         self._cancel = False
-        self._prog = {"stage": "Starting", "done": 0, "total": 0, "running": True, "error": None,
-                     "started": time.time()}
+        self._prog = {"stage": "Starting", "done": 0, "total": 0, "running": True, "error": None}
         threading.Thread(target=self._scan, args=(opts,), daemon=True).start()
         return True
 
@@ -127,10 +130,17 @@ class Api:
         try:
             def progress(stage, done, total):
                 self._prog.update(stage=stage, done=done, total=total)
+            self._thumbs.clear()  # a photo may have been edited since the last scan
+            folder = self.folder_info(opts["folder"])
+            if not folder["ok"]:
+                self._prog.update(running=False, error=folder["why"])
+                return
+            # without a Recycle Bin the holding folder is deleted by hand, so nothing would carry details over
+            keep_details = bool(opts.get("merge")) and folder["recycle"]
             ai = {"url": opts["ai_url"], "model": opts["ai_model"]} if opts.get("ai") and opts.get("ai_model") else None
             rep = analyze(opts["folder"], opts.get("recursive", True), opts.get("level", "pose"),
                           progress=progress, cancelled=lambda: self._cancel, log=lambda m: progress(m, 0, 0), ai=ai,
-                          mode=opts.get("mode", "bursts"), keep_details=bool(opts.get("merge")))
+                          mode=opts.get("mode", "bursts"), keep_details=keep_details)
             if rep is None:
                 self._prog.update(running=False, stage="Cancelled - nothing was moved.")
                 return
@@ -145,14 +155,15 @@ class Api:
                     if s["id"] in blocked:
                         s.update(keep=True, blocked=blocked[s["id"]])
             rep["run"] = run
-            rep["merge"] = bool(opts.get("merge"))
-            rep["recycle"], rep["recycle_why"] = fileops.recycle_supported(rep["root"])
+            rep["merge"] = keep_details
+            rep["recycle"], rep["recycle_why"] = folder["recycle"], folder["recycle_why"]
             rep["holding"] = fileops.holding_dir(rep["root"], run)
             with self._lock:
                 self._report, self._run = rep, run
                 self._persist()
             self._prog.update(running=False, stage="done")
         except Exception as e:
+            traceback.print_exc()  # goes to log.txt when started without a console
             self._prog.update(running=False, error=f"{type(e).__name__}: {e}")
 
     def progress(self):
@@ -175,6 +186,8 @@ class Api:
         for g in rep["groups"]:
             for s in g["shots"]:
                 s["held"] = s["id"] in held
+                if not s.get("recycled") or s["held"]:  # what is on disk wins over the saved review
+                    s.update(keep=not s["held"], recycled=False)
         rep["recycle"], rep["recycle_why"] = fileops.recycle_supported(rep["root"])
         self._report, self._run = rep, run
         return True
@@ -193,7 +206,7 @@ class Api:
             return self._thumbs[key]
         try:
             url = _data_url(_render(fileops.path_for(self._run, sid), size))
-        except OSError:  # recycled, or moved outside the app
+        except Exception:  # recycled, moved outside the app, or not readable as a picture
             return None
         if size <= 360:  # grid thumbnails only: large compare previews would fill memory over a long review
             self._thumbs[key] = url
@@ -207,7 +220,7 @@ class Api:
         from .features import load_image
         try:
             img = load_image(fileops.path_for(self._run, sid))
-        except OSError:
+        except Exception:
             return None
         x0, y0, x1, y1 = s["face_box"]
         p = (x1 - x0) * 0.35
@@ -235,7 +248,7 @@ class Api:
             s["keep"] = keep
             s["user"] = True
             self._persist()
-            return {"ok": True}
+            return {"ok": True, "group": g}
 
     def focus(self, gid, sid=None, idx=None):
         """Re-pick a burst around one person (person `idx` in photo `sid`), or automatically when sid is None,
@@ -276,7 +289,7 @@ class Api:
             for s in live:  # what is on disk wins over the plan
                 s["keep"] = not s["held"]
             self._persist()
-            return {"ok": True, "skipped": len(skipped)}
+            return {"ok": True, "skipped": len(skipped), "group": g}
 
     def _carry_over(self):
         """Before recycling copies: carry their photo details over to the kept copy (merge.apply). A set whose
@@ -346,10 +359,7 @@ class Api:
 
     def open_holding(self):
         if self._report and os.path.isdir(self._report["holding"]):
-            _reveal(self._report["holding"], select=False)
-
-    def show_in_folder(self, sid):
-        _reveal(fileops.path_for(self._run, sid), select=True)
+            _reveal(self._report["holding"])
 
     def clear_cache(self):
         from .pipeline import clear_cache
@@ -357,15 +367,12 @@ class Api:
         return True
 
 
-def _reveal(path, select):
-    """Open a folder, or the folder holding a file with that file selected where the platform can."""
-    path = os.path.normpath(path)
+def _reveal(folder):
+    """Open a folder in the file manager."""
     if os.name == "nt":
-        subprocess.Popen(["explorer", "/select,", path]) if select else os.startfile(path)
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", "-R", path] if select else ["open", path])
+        os.startfile(folder)
     else:
-        subprocess.Popen(["xdg-open", os.path.dirname(path) if select else path])
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
 
 
 def _page():

@@ -141,3 +141,32 @@ def test_copies_of_a_set_aside_burst_frame_join_its_burst(tmp_path, monkeypatch)
     assert len(groups) == 1 and groups[0]["type"] == "burst"  # one card: each photo shown once
     keep = {os.path.basename(s["id"]): s["keep"] for s in groups[0]["shots"]}
     assert keep == {"IMG_2.jpg": True, "IMG_1.jpg": False, "IMG_1 (1).jpg": False}
+
+
+def test_raw_file_only_the_copy_has_is_flagged(tmp_path):
+    _photo(tmp_path / "IMG_1.jpg", 1)
+    (tmp_path / "IMG_1.dng").write_bytes(b"raw")
+    Image.open(tmp_path / "IMG_1.jpg").resize((800, 600), Image.Resampling.NEAREST).save(  # bigger export: kept
+        tmp_path / "export.jpg", exif=Image.open(tmp_path / "IMG_1.jpg").getexif())
+    [g] = analyze(str(tmp_path), mode="dupes", keep_details=True)["groups"]
+    assert [os.path.basename(s["id"]) for s in g["shots"] if s["keep"]] == ["export.jpg"]
+    assert g["confidence"] == "close" and "Only the copies have: the RAW file" in g["flags"]
+
+
+def test_old_dates_and_empty_files_do_not_break_a_scan(tmp_path):
+    _photo(tmp_path / "old.jpg", 1, when="1955:07:01 10:00:00")
+    _photo(tmp_path / "zero.jpg", 2, when="0001:01:01 00:00:00")
+    for n in ("a.jpg", "b.jpg"):
+        (tmp_path / n).write_bytes(b"")
+    rep = analyze(str(tmp_path), mode="dupes")
+    assert rep["photos"] == 4 and rep["groups"] == []
+    assert scan.read_exif(str(tmp_path / "old.jpg"))["time"] < 0
+
+
+def test_cancel_stops_while_finding_and_comparing(tmp_path):
+    for i in range(3):
+        _photo(tmp_path / f"{i}.jpg", 1)
+    assert analyze(str(tmp_path), mode="dupes", cancelled=lambda: True) is None
+    stage = []
+    assert analyze(str(tmp_path), mode="dupes", progress=lambda s, *a: stage.append(s),
+                   cancelled=lambda: "Comparing copies" in stage) is None

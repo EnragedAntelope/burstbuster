@@ -12,14 +12,24 @@ from PIL import Image
 from . import HOLDING_DIR
 
 pillow_heif.register_heif_opener()  # without it HEIC photos get no capture time and never group by time
+Image.MAX_IMAGE_PIXELS = 200_000_000  # Pillow refuses over twice this; its default refuses 200 MP phone photos
 
 IMAGE_EXT = {".jpg", ".jpeg", ".heic", ".heif", ".png"}
-RAW_EXT = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2"}
+RAW_EXT = {".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw"}
 COMPANION_EXT = {".mov", ".mp4", ".aae", ".xmp"}
 ALL_EXT = IMAGE_EXT | RAW_EXT | COMPANION_EXT
 
 # Cloud-only placeholders (OneDrive etc.): reading them would trigger a download.
 _CLOUD_ATTRS = 0x1000 | 0x40000 | 0x400000  # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+
+# Folders whose files belong to something else: recycle bins (Windows, Synology, QNAP), NAS thumbnails, and photo
+# libraries that are folders on disk (moving a file out of one breaks the library)
+_MANAGED_DIRS = {HOLDING_DIR.lower(), "$recycle.bin", "#recycle", "@recycle", "@eadir"}
+_LIBRARY_EXT = (".photoslibrary", ".photolibrary", ".migratedphotolibrary", ".aplibrary", ".lrdata")
+
+
+def managed_dir(name):
+    return name.lower() in _MANAGED_DIRS or name.lower().endswith(_LIBRARY_EXT)
 
 
 @dataclass
@@ -48,14 +58,15 @@ class Shot:
 def _is_link(entry):
     if entry.is_symlink():
         return True
-    # junctions are reparse-point folders (DirEntry.is_junction needs Python 3.12); files can be reparse
-    # points too (OneDrive), so only folders count here
+    # junctions (DirEntry.is_junction needs Python 3.12). Only a "name surrogate" tag points elsewhere: OneDrive
+    # folders are reparse points too, and hold real photos
     return entry.is_dir(follow_symlinks=False) and bool(
-        getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)  # REPARSE_POINT
+        getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) & 0x20000000)
 
 
 def walk(root, recursive=True, skipped=None):
-    """Yield (path, stat) for candidate files. Never follows links/junctions; skips the holding folder.
+    """Yield (path, stat) for candidate files. Never follows links/junctions; skips the holding folder, hidden
+    folders and managed ones (recycle bins, photo libraries).
     Cloud-only placeholders are appended to `skipped` instead of yielded."""
     skipped = [] if skipped is None else skipped
     stack = [str(root)]
@@ -70,7 +81,7 @@ def walk(root, recursive=True, skipped=None):
                 if _is_link(e):
                     continue
                 if e.is_dir(follow_symlinks=False):
-                    if recursive and e.name != HOLDING_DIR and not e.name.startswith("."):
+                    if recursive and not managed_dir(e.name) and not e.name.startswith("."):
                         stack.append(e.path)
                     continue
                 if Path(e.name).suffix.lower() not in ALL_EXT:
@@ -90,7 +101,7 @@ def _key(path):
     name = p.name.lower()
     while Path(name).suffix.lower() in ALL_EXT:
         name = name[: -len(Path(name).suffix)]
-    return (str(p.parent).lower(), name)
+    return (str(p.parent), name)
 
 
 def _pick_primary(paths):
@@ -118,12 +129,18 @@ def _apple_burst_id(mn):
     return None
 
 
+def epoch(t):
+    """Camera clock time as seconds since 1970, with no time zone. Not t.timestamp(): that fails on Windows for dates
+    before 1970 (scanned photos) and jumps by an hour at a clock change."""
+    return (t - datetime(1970, 1, 1)).total_seconds()
+
+
 def read_exif(path):
     """Capture time, camera id, stored size, orientation and how many tags. Missing values are simply absent."""
     out = {}
     try:
         if Path(path).suffix.lower() in RAW_EXT:
-            return out  # shortcut: RAW-only shots get no EXIF time, add rawpy/exiftool metadata if needed
+            return out  # a RAW-only shot gets its time in features.measure(), which opens the file anyway
         with Image.open(path) as im:
             out["dims"] = im.size  # stored pixels (before EXIF rotation); header only, no decode
             e = im.getexif()
@@ -139,7 +156,7 @@ def read_exif(path):
             t = datetime.strptime(str(dt).strip()[:19], "%Y:%m:%d %H:%M:%S")
             sub = str(ex.get(37521) or "0").strip() or "0"
             digits = "".join(c for c in sub if c.isdigit())
-            out["time"] = t.timestamp() + (float("0." + digits) if digits else 0.0)
+            out["time"] = epoch(t) + (float("0." + digits) if digits else 0.0)
         except ValueError:
             pass
     out["camera"] = " ".join(str(x).strip() for x in (e.get(271), e.get(272), ex.get(42033)) if x)
@@ -149,16 +166,26 @@ def read_exif(path):
     return out
 
 
-def inventory(root, recursive=True):
+def _no_tick(done=0, total=0):
+    """Stand-in for the caller's tick(), which reports progress and may raise to stop a cancelled scan."""
+
+
+def inventory(root, recursive=True, tick=_no_tick):
     """Return (shots, skipped_cloud_paths)."""
     groups, skipped = {}, []
     for path, st in walk(root, recursive, skipped):
+        tick()
         groups.setdefault(_key(path), []).append((path, st.st_size, st.st_mtime_ns))
+    cloud = {_key(p) for p in skipped}
     shots = []
-    for files in groups.values():
+    for n, (key, files) in enumerate(groups.items()):
+        tick(n, len(groups))
         primary = _pick_primary([f[0] for f in files])
         if primary is None:
             continue  # a video or sidecar on its own is not a photo; leave it alone
+        if key in cloud:  # part of this shot is cloud-only: moving the rest would split it up
+            skipped.append(primary)
+            continue
         # a second picture of the same name (photo.jpg + photo.png, IMG_1.jpg + img_1.jpg on Linux) is a shot
         # of its own, judged like any other, never a passenger that moves with the first
         extra = [f for f in files if f[0] != primary and Path(f[0]).suffix.lower() in IMAGE_EXT]
@@ -193,17 +220,18 @@ def _same(shots, key):
     return [g for g in by.values() if len(g) > 1]
 
 
-def exact_duplicates(shots):
+def exact_duplicates(shots, tick=_no_tick):
     """Groups of shots whose primary files are byte-identical. Only same-size files are read, and only those
     whose first 64 KB also match are read in full (uncompressed RAWs from one camera all share one size)."""
     by_size = {}
     for s in shots:
-        by_size.setdefault(s.stat[0], []).append(s)
+        if s.stat[0]:  # empty files are failed copies of different photos, not copies of each other
+            by_size.setdefault(s.stat[0], []).append(s)
     groups = []
     for same in by_size.values():
         if len(same) > 1:
-            for cands in _same(same, lambda s: file_hash(s.primary, 1 << 16)):
-                groups += _same(cands, lambda s: file_hash(s.primary))
+            for cands in _same(same, lambda s: tick() or file_hash(s.primary, 1 << 16)):
+                groups += _same(cands, lambda s: tick() or file_hash(s.primary))
     return groups
 
 
@@ -255,7 +283,7 @@ def pixel_hash(path):
     return None
 
 
-def same_pixels(shots):
+def same_pixels(shots, tick=_no_tick):
     """Groups of shots that are the same picture with different metadata (see pixel_hash). Only shots sharing
     stored size and capture time are read, so this stays cheap on a large library."""
     by_key = {}
@@ -268,6 +296,7 @@ def same_pixels(shots):
             continue
         by_hash = {}
         for s in same:
+            tick()
             h = pixel_hash(s.primary)
             if h:  # a different rotation tag shows a different picture, so it is part of the key
                 by_hash.setdefault((h, s.exif.get("orient", 1)), []).append(s)
@@ -284,8 +313,7 @@ def look(path):
     from PIL import ImageFilter, ImageOps
     try:
         with Image.open(path) as im:
-            if im.format == "JPEG":
-                im.draft("YCbCr", (256, 256))  # a 1/8 draft (64 px) adds noise that hides small local edits
+            im.draft("YCbCr", (256, 256))  # a 1/8 draft (64 px) adds noise that hides small local edits
             im = ImageOps.exif_transpose(im).convert("YCbCr")
             t = np.asarray(im.resize((16, 16), Image.Resampling.BOX), np.float32)
             # the blur absorbs the sub-pixel shift between two sizes of a detailed picture

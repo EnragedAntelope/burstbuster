@@ -17,13 +17,22 @@ if not exist ".venv\Scripts\python.exe" (
     pause
     exit /b 1
   )
+)
+
+rem The copy in .venv is written only after a complete install, so a setup that was interrupted is finished
+rem on the next start, and an update that needs newer packages gets them.
+fc /b requirements.txt .venv\requirements-installed.txt >nul 2>nul
+if errorlevel 1 (
+  echo Installing packages. This can take a few minutes.
   ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
   if errorlevel 1 (
-    echo Installing packages failed. See the messages above.
-    rmdir /s /q .venv
+    echo Installing packages failed. See the messages above, then run START.bat again.
+    rem without a working pip only a fresh start helps
+    ".venv\Scripts\python.exe" -m pip --version >nul 2>nul || rmdir /s /q .venv
     pause
     exit /b 1
   )
+  copy /y requirements.txt .venv\requirements-installed.txt >nul
 )
 
 rem Downloads the AI models once (hash-checked); does nothing if they are already there.

@@ -20,11 +20,18 @@ if [ ! -x .venv/bin/python ]; then
     rm -rf .venv  # a half-made one would make the next run skip setup
     exit 1
   fi
+fi
+
+# The copy in .venv is written only after a complete install, so a setup that was interrupted is finished on the
+# next start, and an update that needs newer packages gets them.
+if ! cmp -s requirements.txt .venv/requirements-installed.txt; then
+  echo "Installing packages. This can take a few minutes."
   if ! .venv/bin/python -m pip install --disable-pip-version-check -q -r requirements.txt; then
-    echo "Installing packages failed. See the messages above."
-    rm -rf .venv
+    echo "Installing packages failed. See the messages above, then run start.sh again."
+    .venv/bin/python -m pip --version >/dev/null 2>&1 || rm -rf .venv  # without pip only a fresh start helps
     exit 1
   fi
+  cp requirements.txt .venv/requirements-installed.txt
 fi
 
 # MediaPipe needs the system OpenGL ES library on Linux; without it every worker dies with no clear message.

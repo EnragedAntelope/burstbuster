@@ -29,7 +29,9 @@ def bursts(shots, feats):
     """Return list of bursts, each a list of shots (>= 2) in time order.
     `feats` maps shot.id -> measure() dict."""
     out = []
-    timed = sorted([s for s in shots if s.time is not None], key=lambda s: (s.camera, s.time))
+    # exactly midnight means a date with no time of day (scanned photos dated by hand): a whole album would be one burst
+    dated = [s for s in shots if s.time is not None and s.time % 86400]
+    timed = sorted(dated, key=lambda s: (s.camera, s.time))
     run = []
     for s in timed:
         if run:
@@ -48,7 +50,7 @@ def bursts(shots, feats):
     # numpy (seconds for 10k photos); use an index (e.g. faiss) if folders reach hundreds of thousands
     untimed = {}
     for s in shots:
-        if s.time is None:
+        if s.time is None or not s.time % 86400:
             untimed.setdefault(os.path.dirname(s.primary), []).append(s)
     for group in untimed.values():
         e = np.array([feats[s.id]["emb"] for s in group])

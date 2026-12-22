@@ -39,8 +39,8 @@ opens with a working bridge, set-aside then Trash on dummy files. macOS: CI test
   - Set aside and restore on a real exFAT card on macOS or Linux (the no-hard-link fallback is tested with a
     mocked `os.link` only).
   - Verify the HEIC fix on a real iPhone HEIC (only a generated one was tested).
-  - Match copies whose EXIF was stripped (messaging apps) to their original by look alone. Idea from
-    krea2-lora-pipeline `31_dedupe.py`: require two independent signals (DINOv2 plus the `scan.look` patch), across
+  - Match copies whose EXIF was stripped (messaging apps) to their original by look alone. Idea:
+    require two independent signals (DINOv2 plus the `scan.look` patch), across
     folders, bucketed by aspect ratio. Also check whether the no-time burst rule (DINOv2 alone, within a folder)
     joins different screenshots of one app.
   - Re-tune `group.LOCAL_DIFF` on real exports (set on the public Windows wallpapers with synthetic edits) and

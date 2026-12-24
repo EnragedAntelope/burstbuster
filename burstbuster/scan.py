@@ -21,6 +21,7 @@ ALL_EXT = IMAGE_EXT | RAW_EXT | COMPANION_EXT
 
 # Cloud-only placeholders (OneDrive etc.): reading them would trigger a download.
 _CLOUD_ATTRS = 0x1000 | 0x40000 | 0x400000  # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+_DATALESS = 0x40000000  # the same on macOS (iCloud Drive): stat.SF_DATALESS, which needs Python 3.13
 
 # Folders whose files belong to something else: recycle bins (Windows, Synology, QNAP), NAS thumbnails, and photo
 # libraries that are folders on disk (moving a file out of one breaks the library)
@@ -84,12 +85,13 @@ def walk(root, recursive=True, skipped=None):
                     if recursive and not managed_dir(e.name) and not e.name.startswith("."):
                         stack.append(e.path)
                     continue
-                if Path(e.name).suffix.lower() not in ALL_EXT:
+                # "._x.jpg" is where macOS keeps the attributes of x.jpg on exFAT and network drives, not a photo
+                if Path(e.name).suffix.lower() not in ALL_EXT or e.name.startswith("._"):
                     continue
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if getattr(st, "st_file_attributes", 0) & _CLOUD_ATTRS:
+            if getattr(st, "st_file_attributes", 0) & _CLOUD_ATTRS or getattr(st, "st_flags", 0) & _DATALESS:
                 skipped.append(e.path)
                 continue
             yield e.path, st
@@ -157,6 +159,8 @@ def read_exif(path):
             sub = str(ex.get(37521) or "0").strip() or "0"
             digits = "".join(c for c in sub if c.isdigit())
             out["time"] = epoch(t) + (float("0." + digits) if digits else 0.0)
+            if not ex.get(36867):  # the date the file was last saved: a batch export gives many photos one time
+                out["saved_time"] = True
         except ValueError:
             pass
     out["camera"] = " ".join(str(x).strip() for x in (e.get(271), e.get(272), ex.get(42033)) if x)
@@ -189,7 +193,12 @@ def inventory(root, recursive=True, tick=_no_tick):
         # a second picture of the same name (photo.jpg + photo.png, IMG_1.jpg + img_1.jpg on Linux) is a shot
         # of its own, judged like any other, never a passenger that moves with the first
         extra = [f for f in files if f[0] != primary and Path(f[0]).suffix.lower() in IMAGE_EXT]
-        for p, own in [(primary, [f for f in files if f not in extra])] + [(f[0], [f]) for f in extra]:
+        sets = []
+        for f in extra:  # with the sidecar that names it in full: photo.png.xmp belongs to photo.png
+            sets.append((f[0], [f] + [c for c in files if Path(c[0]).suffix.lower() in COMPANION_EXT
+                                      and Path(c[0]).stem == Path(f[0]).name]))
+        taken = [f for _, own in sets for f in own]
+        for p, own in [(primary, [f for f in files if f not in taken])] + sets:
             ex = read_exif(p)
             shots.append(Shot(primary=p, files=sorted(own), time=ex.get("time"), camera=ex.get("camera", ""),
                               exif=ex))
@@ -284,16 +293,18 @@ def pixel_hash(path):
 
 
 def same_pixels(shots, tick=_no_tick):
-    """Groups of shots that are the same picture with different metadata (see pixel_hash). Only shots sharing
-    stored size and capture time are read, so this stays cheap on a large library."""
-    by_key = {}
-    for s in shots:
-        if s.exif.get("dims"):
-            by_key.setdefault((s.exif["dims"], s.time), []).append(s)
+    """Groups of shots that are the same picture with different metadata (see pixel_hash). Only shots that share
+    stored size and a cheap second sign are read in full, so this stays fast on a large library."""
+    def key(s):
+        tick()
+        if Path(s.primary).suffix.lower() not in {".jpg", ".jpeg"}:
+            return s.exif["dims"], s.time
+        # a JPEG ends with picture data, the same in every copy even when the date taken was changed or removed
+        with open(s.primary, "rb") as f:
+            f.seek(-min(s.stat[0], 1024), os.SEEK_END)
+            return s.exif["dims"], f.read()
     groups = []
-    for same in by_key.values():
-        if len(same) < 2:
-            continue
+    for same in _same([s for s in shots if s.exif.get("dims")], key):
         by_hash = {}
         for s in same:
             tick()
@@ -320,9 +331,9 @@ def look(path):
             g = np.asarray(im.getchannel(0).resize((64, 64), Image.Resampling.BOX).filter(ImageFilter.GaussianBlur(1)),
                            np.float32)
     except Exception:
-        return {"emb": [0.0] * 768, "patch": None}
+        return {"emb": np.zeros(768, np.float32), "patch": None}
     y = t[..., 0].ravel()
     # brightness is centred (exposure edits still match); colour is not, so a grey edit has none
     a = np.concatenate([y - y.mean(), (t[..., 1:] - 128).ravel()])
     n = float(np.linalg.norm(a))
-    return {"emb": (a / n).tolist() if n else a.tolist(), "patch": g - g.mean()}
+    return {"emb": a / n if n else a, "patch": g - g.mean()}

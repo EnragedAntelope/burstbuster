@@ -1,6 +1,7 @@
 """CLI. `python -m burstbuster scan <folder>` is read-only; `python -m burstbuster` opens the app."""
 import argparse
 import json
+import os
 import sys
 
 
@@ -15,6 +16,9 @@ def main():
     sc.add_argument("--report", help="write the JSON report here")
     a = ap.parse_args()
     if a.cmd == "scan":
+        if not os.path.isdir(a.folder):
+            sc.error(f"no such folder: {a.folder}")
+        sys.stdout.reconfigure(errors="replace")  # redirected on Windows: a Japanese file name must not stop it
         from .pipeline import analyze
         rep = analyze(a.folder, not a.no_subfolders, a.level, mode="dupes" if a.dupes else "bursts",
                       progress=lambda st, d, t: print(f"\r{st} {d}/{t}   ", end="", file=sys.stderr))

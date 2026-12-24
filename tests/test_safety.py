@@ -436,3 +436,58 @@ def test_older_measurements_are_dropped(tmp_path, monkeypatch):
         db.commit()
         db.close()
         assert pipeline.cached_feats(["a"]) == {"a": {}}
+
+
+def test_mac_attribute_files_and_cloud_placeholders_are_not_photos(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    _make(tmp_path, "a.jpg")
+    _make(tmp_path, "._a.jpg")
+    skipped = []
+    assert [Path(p).name for p, _ in scan.walk(tmp_path, True, skipped)] == ["a.jpg"] and skipped == []
+
+    class Entry:  # a macOS iCloud file whose content is not on this Mac
+        name, path = "b.heic", "b.heic"
+        is_symlink = is_dir = lambda self, **k: False
+        stat = lambda self, **k: SimpleNamespace(st_flags=0x40000000)  # noqa: E731
+    monkeypatch.setattr(scan.os, "scandir", lambda d: [Entry()])
+    assert list(scan.walk("x", True, skipped)) == [] and skipped == ["b.heic"]
+
+
+def test_sidecar_goes_with_the_picture_it_names(tmp_path):
+    for n in ("photo.jpg", "photo.png", "photo.png.xmp", "photo.xmp"):
+        _make(tmp_path, n)
+    by = {Path(s.primary).name: [Path(f).name for f, _, _ in s.files] for s in scan.inventory(str(tmp_path))[0]}
+    assert by == {"photo.jpg": ["photo.jpg", "photo.xmp"], "photo.png": ["photo.png", "photo.png.xmp"]}
+
+
+def test_run_whose_holding_folder_was_deleted_closes_and_can_come_back(tmp_path):
+    root = tmp_path / "photos"
+    a = _make(root, "IMG_1.JPG")
+    fileops.set_aside(root, "run1", [_shot(a)])
+    fileops.reconcile()
+    assert len(fileops.open_runs()) == 1  # still there: still open
+    away = tmp_path / "away"
+    os.rename(root, away)  # the drive is unplugged: says nothing about the photos
+    fileops.reconcile()
+    assert len(fileops.open_runs()) == 1
+    os.rename(away, root)
+    os.rename(root / HOLDING_DIR, away)
+    fileops.reconcile()
+    assert fileops.open_runs() == []
+    os.rename(away, root / HOLDING_DIR)
+    fileops.reconcile()
+    assert fileops.restore("run1")["restored"] == [str(a)] and a.exists()
+
+
+def test_cli_reports_a_missing_folder_and_prints_any_file_name(tmp_path):
+    import shutil
+    import sys
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    env.update(LOCALAPPDATA=str(tmp_path / "app"), XDG_DATA_HOME=str(tmp_path / "app"), HOME=str(tmp_path / "app"))
+    scan_cmd = lambda d: subprocess.run([sys.executable, "-m", "burstbuster", "scan", str(d), "--dupes"],  # noqa: E731
+                                        cwd=REPO, env=env, capture_output=True)
+    assert scan_cmd(tmp_path / "nope").returncode == 2
+    a = _make(tmp_path, "pics/\u5199\u771f.jpg")
+    shutil.copy(a, a.with_name("\u5199\u771f (1).jpg"))
+    r = scan_cmd(a.parent)
+    assert r.returncode == 0 and b"1 groups" in r.stdout

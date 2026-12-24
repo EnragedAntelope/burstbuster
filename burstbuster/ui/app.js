@@ -366,6 +366,7 @@ function markSel(scroll) {
 
 document.addEventListener("keydown", (e) => {
   if (e.target.matches?.("input, select, textarea")) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;  // Ctrl+X is a cut, not "set aside"
   if (e.key === "?") { $("help").hidden = false; return; }
   if (e.key === "Escape") {
     $("help").hidden = true; $("compare").hidden = true; cmpShot = null;

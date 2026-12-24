@@ -148,10 +148,10 @@ class Api:
             run = fileops.new_run_id()
             aside = [s for g in rep["groups"] for s in g["shots"] if not s["keep"]]
             res = fileops.set_aside(rep["root"], run, [{"id": s["id"], "stat": s["stat"]} for s in aside])
-            blocked = dict(res["skipped"])
+            blocked, moved = dict(res["skipped"]), set(res["moved"])
             for g in rep["groups"]:
                 for s in g["shots"]:
-                    s["held"] = s["id"] in res["moved"]
+                    s["held"] = s["id"] in moved
                     if s["id"] in blocked:
                         s.update(keep=True, blocked=blocked[s["id"]])
             rep["run"] = run
@@ -247,6 +247,7 @@ class Api:
                 s["held"] = True
             s["keep"] = keep
             s["user"] = True
+            s.pop("blocked", None)
             self._persist()
             return {"ok": True, "group": g}
 

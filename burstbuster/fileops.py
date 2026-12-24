@@ -25,6 +25,7 @@ def _db():
     db.execute("""CREATE TABLE IF NOT EXISTS moves(
         id INTEGER PRIMARY KEY, run TEXT, root TEXT, shot TEXT, src TEXT, dst TEXT,
         size INT, mtime INT, state TEXT, note TEXT, updated TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS moves_run_src ON moves(run, src)")  # path_for() runs per thumbnail
     return db
 
 
@@ -244,7 +245,7 @@ def recycle(run, recycler=None):
     present = [r for r in rows if os.path.exists(r[1])]
     hold = holding_dir(rows[0][2], run)
     if os.path.isdir(rows[0][2]):  # drive is there but the file is not: removed by hand, never coming back
-        for row_id, _, _ in (r for r in rows if r not in present):
+        for row_id in {r[0] for r in rows} - {r[0] for r in present}:
             _set(db, row_id, "gone", "missing from the holding folder")
     error = None
     try:
@@ -286,12 +287,21 @@ def _prune_empty(hold):
 
 def reconcile():
     """After a crash: settle any move that was journaled but not confirmed. Returns problems to show.
-    Also picks up photos restored from the Recycle Bin: Windows puts them back in the holding folder."""
+    Also picks up photos restored from the Recycle Bin (Windows puts them back in the holding folder), and closes
+    runs whose holding folder you deleted yourself. If it comes back, so does the run."""
     db = _db()
     problems = []
+    # each folder once: asking for one on a NAS that is switched off takes seconds
+    there = {r for r, in db.execute("SELECT DISTINCT root FROM moves WHERE state IN ('moved', 'recycled', 'gone')")
+             if os.path.isdir(r)}
+    for run, root in db.execute("SELECT DISTINCT run, root FROM moves WHERE state='moved'").fetchall():
+        if root in there and not os.path.isdir(holding_dir(root, run)):
+            db.execute("UPDATE moves SET state='gone', note='holding folder deleted', updated=? "
+                       "WHERE run=? AND root=? AND state='moved'", (time.strftime("%Y-%m-%d %H:%M:%S"), run, root))
+            db.commit()
     left = "state IN ('recycled', 'gone')"
     for run, root in db.execute(f"SELECT DISTINCT run, root FROM moves WHERE {left}").fetchall():
-        if os.path.isdir(holding_dir(root, run)):
+        if root in there and os.path.isdir(holding_dir(root, run)):
             for row_id, dst in db.execute(f"SELECT id, dst FROM moves WHERE run=? AND root=? AND {left}",
                                           (run, root)).fetchall():
                 if os.path.lexists(dst):

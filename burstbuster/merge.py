@@ -38,6 +38,8 @@ def _read_xmp(x, out):
     for f, tags in _XMP_TAGS.items():
         for t in tags:
             v = _xmp_value(x, t)
+            if f == "rating" and v and _norm(f, v) == 0:
+                continue  # 0 means not rated; many cameras write it into every photo
             if v and not out.get(f):
                 out[f] = v
     for f, tag in (("keywords", "dc:subject"), ("title", "dc:title"), ("description", "dc:description")):
@@ -62,10 +64,13 @@ def details(primary, files=()):
         for f, tag in (("make", 271), ("model", 272)):
             if str(e.get(tag) or "").strip():
                 out[f] = str(e.get(tag)).strip()
-        if e.get(18246):
-            out["rating"] = str(int(e.get(18246)))
-        if gps.get(2) and gps.get(4):
-            out["lat"], out["lon"] = _gps(gps[2], gps.get(1, "N")), _gps(gps[4], gps.get(3, "E"))
+        try:
+            if e.get(18246):
+                out["rating"] = str(int(e.get(18246)))
+            if gps.get(2) and gps.get(4):
+                out["lat"], out["lon"] = _gps(gps[2], gps.get(1, "N")), _gps(gps[4], gps.get(3, "E"))
+        except (TypeError, ValueError, ArithmeticError):
+            pass  # a place of 0/0 (no GPS fix) must not hide the keywords and rating below
         _read_xmp(xmp.decode("utf-8", "replace") if isinstance(xmp, bytes) else str(xmp), out)
     except Exception:
         pass  # unreadable: contributes nothing

@@ -170,3 +170,46 @@ def test_cancel_stops_while_finding_and_comparing(tmp_path):
     stage = []
     assert analyze(str(tmp_path), mode="dupes", progress=lambda s, *a: stage.append(s),
                    cancelled=lambda: "Comparing copies" in stage) is None
+
+
+def test_copy_with_another_date_is_found_and_read_only_when_the_ends_match(tmp_path, monkeypatch):
+    _photo(tmp_path / "a.jpg", 1)
+    _photo(tmp_path / "b.jpg", 1, when="2020:01:01 09:00:00")  # the same picture, its date taken corrected
+    _photo(tmp_path / "c.jpg", 2)
+    read = []
+    real = scan.pixel_hash
+    monkeypatch.setattr(scan, "pixel_hash", lambda p: read.append(os.path.basename(p)) or real(p))
+    [g] = analyze(str(tmp_path), mode="dupes")["groups"]
+    assert sorted(os.path.basename(s["id"]) for s in g["shots"]) == ["a.jpg", "b.jpg"]
+    assert sorted(read) == ["a.jpg", "b.jpg"]
+
+
+def test_smaller_saves_when_burst_frames_share_a_second(tmp_path, monkeypatch):
+    for i in (1, 2, 3):  # a camera that saves whole seconds gives these one time
+        _photo(tmp_path / f"f{i}.jpg", i)
+    looked = []
+    real = scan.look
+    monkeypatch.setattr(scan, "look", lambda p: looked.append(p) or real(p))
+    assert analyze(str(tmp_path), mode="dupes")["groups"] == [] and looked == []  # one size: no smaller save here
+    Image.open(tmp_path / "f2.jpg").resize((200, 150)).save(tmp_path / "s.jpg",
+                                                            exif=Image.open(tmp_path / "f2.jpg").getexif())
+    [g] = analyze(str(tmp_path), mode="dupes")["groups"]
+    assert {os.path.basename(s["id"]): s["keep"] for s in g["shots"]} == {"f2.jpg": True, "s.jpg": False}
+
+
+def test_ai_that_stops_answering_is_not_asked_again(tmp_path, monkeypatch):
+    from burstbuster import pipeline, vlm
+    for i in range(10):  # five bursts of two equally good frames: five close calls
+        _photo(tmp_path / f"{i}.jpg", i, when=f"2024:05:01 10:{i // 2:02d}:0{i % 2}")
+    monkeypatch.setattr(pipeline, "_measure_all", lambda shots, *a: ({s.id: {
+        "sharp": 50, "frame_sharp": 50, "subject_kind": "centre", "clip_hi": 0.0, "brightness": 0.5, "time": None,
+        "faces": [], "emb": [1.0] + [0.0] * 7, "w": 400, "h": 300} for s in shots}, []))
+    asked = []
+
+    def hang(*a):
+        asked.append(a)
+        raise TimeoutError
+    monkeypatch.setattr(vlm, "choose", hang)
+    groups = analyze(str(tmp_path), ai={"url": "http://127.0.0.1:1/v1", "model": "m"})["groups"]
+    assert len(groups) == 5 and len(asked) == 3
+    assert all("AI second opinion unavailable" in g["flags"][0] for g in groups)

@@ -258,3 +258,24 @@ def test_hdr_jpeg_is_measured_like_a_plain_one(tmp_path):
     assert Image.open(tmp_path / "hdr.jpg").format == "MPO"
     a, b = (features.load_image(str(tmp_path / n)) for n in ("a.jpg", "hdr.jpg"))
     assert a.shape == b.shape == (400, 600, 3) and (a == b).all()
+
+
+def test_photos_saved_together_are_a_burst_only_if_they_look_alike():
+    shots, feats = _burst([(0, _feat(1, _emb(1))), (1, _feat(1, _emb(2))), (2, _feat(1, _emb(2)))])
+    assert len(group.bursts(shots, feats)[0]) == 3
+    for s in shots:
+        s.exif["saved_time"] = True  # only the file's save date is known, as after a batch export
+    assert [[s.primary for s in b] for b in group.bursts(shots, feats)] == [["p1.jpg", "p2.jpg"]]
+
+
+def test_export_without_its_fraction_of_a_second_still_matches():
+    p = np.random.default_rng(0).normal(0, 40, (64, 64))
+
+    def mk(n, dims, t):
+        return Shot(primary=n, files=[(n, 1, 1)], time=t, camera="cam", exif={"dims": dims})
+    shots = [mk("a.jpg", (4000, 3000), 5.25), mk("b.jpg", (4000, 3000), 5.5), mk("export.jpg", (2000, 1500), 5.0),
+             mk("frame.jpg", (2000, 1500), 5.75), mk("later.jpg", (2000, 1500), 6.0)]
+    feats = {s.id: {"emb": _emb(3), "patch": p} for s in shots}
+    feats["a.jpg"] = {"emb": _emb(3), "patch": p + np.random.default_rng(1).normal(0, 4, (64, 64))}
+    # to the frame it looks most like; a smaller frame with its own time is another moment
+    assert [[s.id for s in g] for g in group.resized_copies(shots, feats)] == [["b.jpg", "export.jpg"]]

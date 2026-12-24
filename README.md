@@ -83,7 +83,8 @@ It also tidies up copies:
   share a name (`photo.jpg` and `photo.png`) are judged as separate photos.
 - Byte-identical copies anywhere in the folder are found.
 - So is the same picture with different photo details: a copy where a rating, tag or date was written into the
-  file (Explorer, Lightroom, exiftool) but the picture itself was not re-saved. JPEG, PNG and HEIC.
+  file (Explorer, Lightroom, exiftool) but the picture itself was not re-saved. JPEG, PNG and HEIC; a copy whose
+  date taken was changed or removed is recognised in JPEG only.
 - Smaller saves of the same photo (same camera and capture time, same shape, for example an export or a shared
   copy) are found too, and the full-size one is kept. A smaller save with different colours (a black-and-white or
   filtered edit), or with part of the picture changed (text added, something removed), is not a copy and is left
@@ -97,7 +98,7 @@ It also tidies up copies:
   the kept photo.
 - A set of copies where a removed copy has details the kept one lacks (a rating, a place, keywords) is shown
   first, marked "Only the copies have: ...", unless the option below will save them. So is a set where only a
-  removed copy comes with a RAW file or a Live Photo video.
+  removed copy comes with a RAW file, a Live Photo video or a sidecar file.
 - **Keep photo details from copies that are removed** (off by default): when you send copies to the Recycle Bin,
   details the kept copy is missing (date taken, camera, place, rating, keywords, title, caption) are saved in a
   new sidecar file next to it, for example `IMG_1.jpg.xmp`, which digiKam, darktable and similar apps read
@@ -128,7 +129,7 @@ It also tidies up copies:
   put them back where they came from.
 - Recycle bins, NAS system folders and photo libraries of other apps (such as an Apple Photos library) are never
   scanned.
-- Cloud-only OneDrive files are skipped on Windows, so a scan never triggers downloads.
+- Cloud-only files (OneDrive on Windows, iCloud Drive on Mac) are skipped, so a scan never triggers downloads.
 
 ## Privacy
 

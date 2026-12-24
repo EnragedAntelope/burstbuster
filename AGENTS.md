@@ -6,21 +6,22 @@ approval. User-facing usage lives in README.md; this file is for working on the 
 
 ## Current state
 
-_Last verified: 2026-12-21_
+_Last verified: 2026-12-24_
 
-- **Status:** main is v1.1.6 (`burstbuster.__version__`), public on GitHub (one release per version); CI runs
+- **Status:** main is v1.1.7 (`burstbuster.__version__`), public on GitHub (one release per version); CI runs
   pytest on Windows, Ubuntu and macOS x Python 3.11-3.14 (`.github/workflows/tests.yml`).
 - **Works:** read-only CLI scan; grouping and picking (eval passed on a private local test set at all three
   levels before release); journaled move / restore / recycle with tests; pywebview GUI (start, progress, review with
   compare and keyboard, done); optional local-only VLM second opinion (tested with LM Studio); following one
   person through a multi-person burst (automatic, plus a "Focus on a person" click override in review);
   smaller saves of one capture (exports, shared copies) set aside before burst picking, full size kept, matched
-  in both modes by `scan.look` (tiny brightness + colour thumbnail; the DINOv2 embedding ignores colour, so a
+  in both modes (to the frame it looks most like when several share a second; a save that lost its fraction of
+  a second still matches) by `scan.look` (tiny brightness + colour thumbnail; the DINOv2 embedding ignores colour, so a
   black-and-white edit would match) plus a 64 px patch check against local edits (`group.local_diff`);
   edited versions (`IMG_E1234`, `-edited`, `-copy(N)`, same folder and second) are a copies set keeping the
   original, shown first (`pipeline.edited_copies`; before, they were judged as burst frames);
   exact copies keep the one with companion files, then more EXIF/XMP, then the name (`pipeline._name_rank`); same
-  picture with edited metadata (JPEG/PNG/HEIC `scan.pixel_hash`) grouped as copies; a copies set whose removed
+  picture with edited metadata (JPEG/PNG/HEIC `scan.pixel_hash`; a changed date taken in JPEG only) grouped as copies; a copies set whose removed
   copies hold details the keeper lacks, and that "Keep photo details" will not save, is flagged "close";
   a copies keeper that burst picking sets aside takes its copies into that burst card (each photo in one card);
   a photo that crashes a worker is found one at a time and listed as unreadable while the rest are measured
@@ -30,11 +31,12 @@ _Last verified: 2026-12-21_
   and it takes the oldest copy's mtime; a failed write puts that set's copies back; underexposed frames set aside
   ("Darker", relative to the brightest shot, checked on real dark bursts); a crash at startup under `pythonw`
   is written to `APP_DIR\log.txt` (checked with a forced crash); at start, saved reviews (`APP_DIR\runs`) of runs
-  with nothing left in a holding folder are deleted (`Api.init`); photos restored from the Recycle Bin (they land in
+  with nothing left in a holding folder are deleted (`Api.init`), and a run whose holding folder was deleted by hand
+  is closed, and reopened if the folder comes back (`fileops.reconcile`); photos restored from the Recycle Bin (they land in
   the holding folder) are picked up again at start (`fileops.reconcile`); RAW-only shots are grouped by the capture
   time LibRaw reads, and RAW files without a usable preview are developed at half size (`features._read_raw`,
   checked on real samples of every type in `scan.RAW_EXT` except `.nrw`); a RAW file or video that only a removed
-  copy has flags the set "close"; macOS/Linux support (Trash via
+  copy has flags the set "close", as does a sidecar; macOS/Linux support (Trash via
   send2trash, Qt webview on Linux, `start.sh`). Linux checked in WSL Ubuntu: CLI scan with models, window
 opens with a working bridge, set-aside then Trash on dummy files. macOS: CI tests only.
 - **In progress:** nothing.
@@ -51,7 +53,7 @@ opens with a working bridge, set-aside then Trash on dummy files. macOS: CI test
     re-time the README speed figures (copy matching now decodes candidates at 256 px).
   - DupeDestroyer: try it on a real library, check a written sidecar opens in digiKam or darktable.
   - Real drag-and-drop (see gaps).
-- **Known gaps:** a full run in the live Windows window (scan, keyboard, "Focus on a person", compare, Recycle Bin,
+- **Known gaps:** skipping iCloud-only files on macOS is tested with a faked file flag only. A full run in the live Windows window (scan, keyboard, "Focus on a person", compare, Recycle Bin,
   restore from it, Put back) is checked on generated demo photos only. Drag-and-drop is wired (pywebview DOM drop event) but untested with a real drag.
   Apple BurstUUID grouping is in, but the private test photos have none (taps, not held-shutter bursts).
   Moment threshold retuned to 0.10 from user feedback (near-identical shots were kept as separate
@@ -103,7 +105,7 @@ Python 3.11+ venv in `.venv` (onnxruntime, Pillow and rawpy set the floor). Mode
 - `features.py` - per-photo measurements in worker processes: pose -> head crop -> face landmarks
   (blink, smile, yaw/pitch), subject sharpness, clipping, DINOv2 embedding; `persons` (object-detector +
   pose boxes, each with its own crop embedding, sharpness and unfiltered face).
-- `group.py` - resized copies (same camera + capture time + shape, fewer pixels), bursts (time gap plus
+- `group.py` - resized copies (same camera + capture second + shape, fewer pixels), bursts (time gap plus
   embedding similarity) and moments (average-linkage on embedding).
 - `pick.py` - filter (hard gates) then rank, with reasons; marks close calls for the VLM. With several
   people, `tracks()` follows each person frame to frame (person-crop embedding) and `subject()` picks whose
@@ -143,6 +145,9 @@ Python 3.11+ venv in `.venv` (onnxruntime, Pillow and rawpy set the floor). Mode
 - Bump `FEATURE_VERSION` in `pipeline.py` whenever `features.measure()` output changes (older rows are dropped).
 - `Shot.time` is the camera clock as seconds since 1970 with no time zone (`scan.epoch`; `datetime.timestamp()`
   crashes on Windows before 1970). Show it as UTC. Exactly 00:00:00 means a date with no time of day.
+- `exif["saved_time"]` marks a time that is only the file's save date (EXIF 306): a batch export gives unrelated
+  photos the same second, so `group.bursts` then also asks for a similar look.
+- XMP rating 0 means "not rated" (many cameras write it into every photo); `merge` treats it as missing.
 - `scan.managed_dir` lists folders that must never be scanned (recycle bins, photo libraries); moving a file out of
   a photo library breaks it.
 - START.bat and start.sh copy `requirements.txt` into `.venv` after a complete install and compare it on every

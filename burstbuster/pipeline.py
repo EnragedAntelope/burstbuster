@@ -6,7 +6,6 @@ import os
 import re
 import sqlite3
 import time
-from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -127,8 +126,11 @@ def _analyze(root, recursive, level, progress, cancelled, log, ai, mode, keep_de
 
     # Smaller saves of the same capture: the picker would judge them on blur and smile, and could keep one.
     # Tiny colour thumbnails, not the model embedding: that ignores colour, so a black-and-white edit would match.
-    n = Counter((s.camera, s.time) for s in shots if s.time is not None and s.exif.get("dims"))
-    alike = [s for s in shots if n[(s.camera, s.time)] > 1]
+    sizes = {}  # only seconds with more than one picture size can hold a smaller save
+    for s in shots:
+        if s.time is not None and s.exif.get("dims"):
+            sizes.setdefault((s.camera, s.time // 1), set()).add(s.exif["dims"])
+    alike = [s for s in shots if s.time is not None and len(sizes.get((s.camera, s.time // 1), ())) > 1]
     looks = {s.id: tick(i, len(alike)) or scan.look(s.primary) for i, s in enumerate(alike)}
     for g in group.resized_copies(shots, looks):
         _add_copies(groups, g, feats, lambda k, s: f"Smaller copy ({_dims(s)}) of {_rel(k, root)}",
@@ -152,9 +154,13 @@ def _analyze(root, recursive, level, progress, cancelled, log, ai, mode, keep_de
 
     if ai and pending_ai:
         from . import vlm
+        no_answer = 0
         for i, (g, ids) in enumerate(pending_ai):
             if cancelled():
                 return None
+            if no_answer >= 3:  # a server that hangs would hold up the scan for minutes per close call
+                g["flags"].append("AI second opinion unavailable (the server stopped answering)")
+                continue
             progress("Asking the AI about close calls", i, len(pending_ai))
             labels = "ABC"[:len(ids)]
             try:
@@ -165,7 +171,9 @@ def _analyze(root, recursive, level, progress, cancelled, log, ai, mode, keep_de
                 pick.apply_ai_choice(g["shots"], ids, choice, reason)
                 if g["top"] == ids[0]:
                     g["top"] = choice
+                no_answer = 0
             except Exception as e:  # the metric pick stands; tell the user why the AI didn't weigh in
+                no_answer = no_answer + 1 if isinstance(e, OSError) else 0
                 g["flags"].append(f"AI second opinion unavailable ({type(e).__name__})")
     # A kept copy that burst picking set aside: its copies go with it into the burst card, so each photo shows once
     aside = {s["id"]: (g, s["moment"]) for g in groups if g["type"] == "burst" for s in g["shots"] if not s["keep"]}
@@ -226,7 +234,8 @@ def _not_aside(shots, groups):
 def _extras(files):
     """What a shot's files hold besides the picture that no other copy can replace."""
     exts = {Path(p).suffix.lower() for p in files}
-    return {name for name, kind in (("the RAW file", scan.RAW_EXT), ("a video", {".mov", ".mp4"})) if exts & kind}
+    return {name for name, kind in (("the RAW file", scan.RAW_EXT), ("a video", {".mov", ".mp4"}),
+                                   ("a sidecar file (may hold edits)", {".xmp", ".aae"})) if exts & kind}
 
 
 def _rel(s, root):

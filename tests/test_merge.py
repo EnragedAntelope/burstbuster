@@ -176,3 +176,17 @@ def test_half_written_sidecar_is_removed(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         merge.write_sidecar(str(tmp_path / "a.jpg"), {"rating": "5"})
     assert [p.name for p in tmp_path.iterdir()] == ["a.jpg"]
+
+
+def test_unrated_and_no_gps_fix_do_not_hide_real_details(tmp_path):
+    from PIL.TiffImagePlugin import IFDRational
+    ex = Image.Exif()
+    g, none = ex.get_ifd(0x8825), (IFDRational(0, 0),) * 3  # what some phones write without a GPS fix
+    g[1], g[2], g[3], g[4] = "N", none, "E", none
+    xmp = b'<x><r xmp:Rating="0"/><dc:subject><rdf:Bag><rdf:li>beach</rdf:li></rdf:Bag></dc:subject></x>'
+    k = str(tmp_path / "k.jpg")
+    Image.new("RGB", (64, 48), "gray").save(k, exif=ex, xmp=xmp)
+    assert merge.details(k) == {"keywords": ["beach"]}  # 0 stars means not rated
+    (tmp_path / "k.jpg.xmp").write_text('<r xmp:Rating="4"/>')
+    assert merge.details(k, [k + ".xmp"])["rating"] == "4"
+    assert merge.plan(merge.details(k), [{"rating": "5"}])[0] == {"rating": "5"}

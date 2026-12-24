@@ -37,8 +37,10 @@ def bursts(shots, feats):
         if run:
             p = run[-1]
             gap = s.time - p.time
+            saved = s.exif.get("saved_time") or p.exif.get("saved_time")  # not when they were taken: look too
             same = s.camera == p.camera and (
-                gap <= BURST_GAP or (gap <= SCENE_GAP and cos(feats[s.id]["emb"], feats[p.id]["emb"]) >= SCENE_SIM)
+                (gap <= BURST_GAP and not saved)
+                or (gap <= SCENE_GAP and cos(feats[s.id]["emb"], feats[p.id]["emb"]) >= SCENE_SIM)
                 or (s.exif.get("burst") is not None and s.exif.get("burst") == p.exif.get("burst")))
             if not same:
                 out.append(run)
@@ -66,22 +68,32 @@ def bursts(shots, feats):
 
 def resized_copies(shots, feats):
     """Groups of one capture saved at different sizes (exports, shared copies): same camera and capture time,
-    same shape, smaller, and nearly identical look. Largest first. A crop changes the shape, so it stays out."""
-    by_capture = {}
+    same shape, smaller, and nearly identical look. Largest first. A crop changes the shape, so it stays out.
+    A camera that saves whole seconds gives several burst frames one time, so a copy goes to the frame it looks
+    most like; an export that lost its fraction of a second still matches within that second."""
+    by_second = {}
     for s in shots:
         if s.time is not None and s.exif.get("dims"):
-            by_capture.setdefault((s.camera, s.time), []).append(s)
-    out = []
-    for g in by_capture.values():
-        g = sorted(g, key=lambda s: -s.exif["dims"][0] * s.exif["dims"][1])
-        big, (bw, bh) = g[0], g[0].exif["dims"]
-        copies = [s for s in g[1:] if s.exif["dims"][0] * s.exif["dims"][1] < bw * bh
-                  and abs(min(s.exif["dims"]) / max(s.exif["dims"]) - min(bw, bh) / max(bw, bh)) < 0.01
-                  and cos(feats[s.id]["emb"], feats[big.id]["emb"]) >= NOTIME_SIM
-                  and local_diff(feats[s.id]["patch"], feats[big.id]["patch"]) <= LOCAL_DIFF]
-        if copies:
-            out.append([big] + copies)
-    return out
+            by_second.setdefault((s.camera, s.time // 1), []).append(s)
+    out = {}
+    for g in by_second.values():
+        bigs = []  # largest first; a copy is never the original of another one
+        for s in sorted(g, key=lambda s: -s.exif["dims"][0] * s.exif["dims"][1]):
+            fits = []
+            for i, b in enumerate(bigs):
+                (w, h), (bw, bh) = s.exif["dims"], b.exif["dims"]
+                if (w * h < bw * bh and (s.time == b.time or not s.time % 1 or not b.time % 1)
+                        and abs(min(w, h) / max(w, h) - min(bw, bh) / max(bw, bh)) < 0.01
+                        and cos(feats[s.id]["emb"], feats[b.id]["emb"]) >= NOTIME_SIM):
+                    diff = local_diff(feats[s.id]["patch"], feats[b.id]["patch"])
+                    if diff <= LOCAL_DIFF:
+                        fits.append((s.time != b.time, diff, i))
+            if fits:
+                big = bigs[min(fits)[2]]
+                out.setdefault(big.id, [big]).append(s)
+            else:
+                bigs.append(s)
+    return list(out.values())
 
 
 def local_diff(a, b):
